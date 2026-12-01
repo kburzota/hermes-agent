@@ -524,6 +524,11 @@ def strip_launch_profile_env(env: dict, target_home: str | Path | None = None) -
     # Authorization gates are the one residue a name list cannot see: a unit-file ``Environment=``
     # or an operator export never appears in the launch ``.env``, the secret scrub ignores
     # non-credentials, and the target's own ``.env`` rarely defines the key to overwrite it (#113270).
+    # Tracing capture policy is per-profile: an exported HERMES_LANGFUSE_* (not in any .env, so the
+    # name list above misses it) must not make a metadata profile record full content. The child
+    # reloads its own .env, which then wins.
+    for key in [k for k in env if k.upper().startswith("HERMES_LANGFUSE_")]:
+        del env[key]
     return strip_profile_gate_env(env)
 
 
