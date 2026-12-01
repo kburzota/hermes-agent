@@ -115,6 +115,10 @@ class _OwnerLink:
         return reply
 
 
+# A loaded owner (load 300+) took >20 s to answer; 90 s outlasts that burst without hanging a dead owner for long.
+OWNER_REPLY_TIMEOUT = 90
+
+
 class WorkerRPC:
     """Bounded authenticated calls to an existing owner; never starts a daemon.
 
@@ -198,7 +202,7 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(OWNER_REPLY_TIMEOUT)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
