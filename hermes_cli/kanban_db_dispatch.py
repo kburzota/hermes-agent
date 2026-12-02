@@ -2034,6 +2034,39 @@ def count_running_tasks_other_boards(board: Optional[str] = None, builders_only:
     return total
 
 
+def _fair_share_limit(board: Optional[str], own_running: int, cap: int) -> Optional[int]:
+    """Spawn limit for ``board`` so one busy board can't hold the host cap.
+
+    Counts other boards with spawnable ready cards; ``share = ceil(cap / (1 + N))``.
+    Returns None (no limit) when none of them is below its share, else how many
+    more this board may start (0 = hold the slot for them). Fails open per board.
+    """
+    try:
+        current = str(_kb.kanban_db_path(board=board).expanduser().resolve())
+        slugs = [m.get("slug") or _kb.DEFAULT_BOARD for m in _kb.list_boards(include_archived=False)]
+    except Exception:
+        return None
+    waiting: list[int] = []  # running count of each other board with ready work
+    for slug in slugs:
+        try:
+            path = _kb.kanban_db_path(board=slug).expanduser()
+            if str(path.resolve()) == current or not path.exists():
+                continue
+            other = _kbc.connect(board=slug)
+            try:
+                if has_spawnable_ready(other):
+                    waiting.append(count_running_tasks(other))
+            finally:
+                with contextlib.suppress(Exception):
+                    other.close()
+        except Exception:
+            continue
+    share = -(-cap // (1 + len(waiting)))
+    if not any(r < share for r in waiting):
+        return None
+    return max(share - own_running, 0)
+
+
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     """Classify system memory pressure: ok/elevated/critical/unknown.
 
@@ -2349,6 +2382,12 @@ def _tick_spawn_budget(
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
+        # Fair share: a board at its share yields to boards with waiting ready cards.
+        fair = _fair_share_limit(board, running_count, max_in_progress)
+        if fair is not None:
+            if fair == 0:
+                return False, None
+            spawn_budget = min(spawn_budget, fair)
 
     # Memory-pressure guard: a static cap can't see the host's actual state.
     # critical -> spawn nothing this tick; elevated -> at most one new worker.
