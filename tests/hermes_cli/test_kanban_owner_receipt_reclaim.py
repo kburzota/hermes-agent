@@ -66,7 +66,7 @@ class _Board:
         with sqlite3.connect(self.ledger) as store:
             store.execute(
                 "CREATE TABLE session_admissions "
-                "(target_session_id TEXT, request_id TEXT, status TEXT, outcome TEXT)"
+                "(target_session_id TEXT, request_id TEXT, status TEXT, outcome TEXT, payload_json TEXT)"
             )
 
     def close(self) -> None:
@@ -77,7 +77,7 @@ class _Board:
         self, tid: str = "t_ghost", *, worker_pid=None, worker_fingerprint=FINGERPRINT,
         worker_bound: bool = False, record_worker_pid: bool = True, owner_pid=None,
         owner_birth=None, admission=("terminal", "interrupted"), dead_hours: int = 15,
-        expires_age_seconds=None, lock_host=None, heartbeat_age=None,
+        expires_age_seconds=None, lock_host=None, heartbeat_age=None, card_marker=False,
     ) -> int:
         """A ``running`` card whose worker died the way t_5ea03658's did."""
         worker_pid = _absent_pid() if worker_pid is None else worker_pid
@@ -108,8 +108,8 @@ class _Board:
         else:
             spawned = {}
         self.event(tid, run, "spawned", spawned, started)
-        payload = {"db": str(self.ledger), "session_id": "sess-1", "pid": owner_pid,
-                   "request_id": f'kanban:["default","{tid}",1]'}
+        payload = {"db": str(self.ledger), "session_id": f"sess-{run}", "pid": owner_pid,
+                   "request_id": f'kanban:["default","{tid}",{run}]'}
         if owner_birth is not None:
             payload["birth"] = owner_birth
         self.event(tid, run, "owner_admitted", payload, started + 30)
@@ -119,8 +119,9 @@ class _Board:
                        started + 60)
         if admission:
             with sqlite3.connect(self.ledger) as store:
-                store.execute("INSERT INTO session_admissions VALUES ('sess-1', ?, ?, ?)",
-                              (payload["request_id"], admission[0], admission[1]))
+                stored = {"kanban_card_v1": {"board": "default", "task_id": tid, "run_id": run}} if card_marker else {}
+                store.execute("INSERT INTO session_admissions VALUES (?, ?, ?, ?, ?)",
+                              (payload["session_id"], payload["request_id"], *admission, json.dumps(stored)))
         self.conn.commit()
         return run
 
@@ -327,3 +328,33 @@ def test_a_live_owner_that_never_wrote_the_admission_no_longer_holds_the_slot(bo
     assert kb.release_stale_claims(board.conn) == 1
     assert board.state("t_stranded")["status"] == "ready"
     assert board.state("t_queued")["status"] == "running"
+
+
+@pytest.mark.parametrize("case", ["expired", "unexpired", "live-worker", "live-bound", "heartbeat",
+                                  "queued", "started", "unknown", "wrong-session", "wrong-request",
+                                  "wrong-run", "wrong-board", "unmarked"])
+def test_interrupted_prebind_reclaim_requires_proof_of_the_current_attempt(board, case):
+    run = board.dead_attempt(
+        owner_pid=os.getpid(), owner_birth=process_birth(psutil.Process()),
+        worker_pid=os.getpid() if case in {"live-worker", "live-bound"} else None,
+        worker_fingerprint=kbd._process_fingerprint(os.getpid()) if case in {"live-worker", "live-bound"} else FINGERPRINT,
+        worker_bound=case == "live-bound", card_marker=case != "unmarked",
+        expires_age_seconds=-3600 if case == "unexpired" else 1,
+        heartbeat_age=0 if case == "heartbeat" else None,
+        admission=(case, None) if case in {"queued", "started", "unknown"} else ("terminal", "interrupted"),
+    )
+    with sqlite3.connect(board.ledger) as store:
+        if case == "wrong-session":
+            store.execute("UPDATE session_admissions SET target_session_id = 'other-session'")
+        if case == "wrong-request":
+            store.execute("UPDATE session_admissions SET request_id = 'other-request'")
+        if case == "wrong-run":
+            store.execute("UPDATE session_admissions SET payload_json = json_set(payload_json, '$.kanban_card_v1.run_id', ?)", (run + 1,))
+        if case == "wrong-board":
+            store.execute("UPDATE session_admissions SET payload_json = json_set(payload_json, '$.kanban_card_v1.board', 'other')")
+
+    reclaimed = case == "expired"
+    assert kb.release_stale_claims(board.conn) == int(reclaimed)
+    row = board.state("t_ghost")
+    assert (row["status"], row["current_run_id"]) == (("ready", None) if reclaimed else ("running", run))
+    assert kbd.detect_crashed_workers(board.conn) == []  # no duplicate reclaim, or unsafe fallback

@@ -25,6 +25,8 @@ def owner_reclaim_paused(conn, task_id):
             return row[1] == 'interrupted'
         if row is None or row[0] in {'queued', 'unknown'}:
             return True
+        if row[0] == 'started' and not _latest_run_event(conn, task_id, 'worker_bound'):
+            return True  # the owner can still bind; bound runs keep their timeout path
         from hermes_cli.process_identity import process_birth
         return process_birth(psutil.Process(binding['pid'])) != binding['birth']
     except (OSError, ValueError, KeyError, sqlite3.Error):
@@ -91,18 +93,26 @@ def _owner_process_gone(receipt) -> bool:
     return birth is not None and current != birth
 
 
-def _admission_never_written(receipt) -> bool:
-    """True when the owner's own ledger has no admission row for this receipt.
-
-    The owner stamped ``owner_admitted`` but never committed the submission (it raised between the
-    two, e.g. a gateway running older in-memory code than the checkout), so no effect can be in
-    flight however alive that owner is. An unreadable ledger is never proof.
-    """
+def _prebind_admission_settled(receipt, task_id, run_id) -> bool:
+    """A live owner either never committed, or settled this exact card attempt."""
     try:
+        session_id, request_id = receipt['session_id'], receipt['request_id']
         with closing(sqlite3.connect(Path(receipt['db']).as_uri() + '?mode=ro', uri=True)) as owner:
-            return owner.execute('SELECT 1 FROM session_admissions WHERE target_session_id=? AND request_id=?',
-                                 (receipt['session_id'], receipt['request_id'])).fetchone() is None
-    except (OSError, ValueError, KeyError, sqlite3.Error):
+            # A row matching only one key is not proof the owner never submitted (#12).
+            rows = owner.execute(
+                'SELECT target_session_id, request_id, status, outcome, payload_json '
+                'FROM session_admissions WHERE target_session_id=? OR request_id=? LIMIT 2',
+                (session_id, request_id)).fetchall()
+        if not rows:
+            return True
+        if len(rows) != 1 or rows[0][:4] != (session_id, request_id, 'terminal', 'interrupted'):
+            return False
+        payload = json.loads(rows[0][4])
+        card = payload.get('kanban_card_v1') if isinstance(payload, dict) else None
+        if not isinstance(card, dict) or card.get('task_id') != task_id or card.get('run_id') != run_id:
+            return False
+        return request_id == 'kanban:' + json.dumps([card['board'], task_id, run_id], separators=(',', ':'))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return False
 
 
@@ -128,8 +138,8 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
 
       * the claim is host-local and EXPIRED (a live claim is the owner still working);
       * no heartbeat inside ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS``;
-      * the receipt's own process is gone or recycled, or its ledger holds no admission row at all
-        (a live owner that never submitted: it raised after ``owner_admitted``);
+      * the owner process is gone or recycled, or its ledger shows no admission or a matching
+        terminal/interrupted Kanban receipt;
       * every worker pid recorded for the run (``tasks.worker_pid``, its ``spawned`` and
         ``worker_bound`` events) is dead or recycled.
 
@@ -141,7 +151,7 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     if _latest_run_event(conn, task_id, 'worker_bound'):
         return False  # a bound run is the crash sweep's to book (bound_interpreter_gone)
     row = conn.execute(
-        "SELECT claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at "
+        "SELECT claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at, current_run_id "
         "FROM tasks WHERE id=?", (task_id,)).fetchone()
     if row is None or not (_host_local_lock(row['claim_lock'])
                            or kb._host_alias_claim_reclaimable(conn, row['claim_expires'])):
@@ -153,13 +163,11 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     heartbeat = kb._to_epoch(row['last_heartbeat_at'])
     if heartbeat is not None and now - heartbeat <= kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS:
         return False
-    receipt = _latest_run_event(conn, task_id, 'owner_admitted')
-    if not (_owner_process_gone(receipt) or _admission_never_written(receipt)):
-        return False
     pids = _run_worker_pids(conn, row, task_id)
-    if not pids:
+    if not pids or any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids):
         return False
-    return not any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids)
+    receipt = _latest_run_event(conn, task_id, 'owner_admitted')
+    return _owner_process_gone(receipt) or _prebind_admission_settled(receipt, task_id, row['current_run_id'])
 
 
 def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
