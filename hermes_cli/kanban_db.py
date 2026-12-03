@@ -3247,6 +3247,8 @@ def edit_task(
 
 
 STRANDED_DEPENDENCY_HEADER = "⚪ DOUG: stranded dependency block, link its parent or unblock"
+# Same line board-sweep honors: it wakes the card once that PR is merged and zite-applied.
+_WAIT_LINE_RE = re.compile(r"^[ \t>*-]*WAIT:[ \t]*[\w.-]+/[\w.-]+#\d+[ \t]+applied\b", re.IGNORECASE | re.MULTILINE)
 _CARD_ID_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
 # Kinds whose reason may name the card being waited on; capability/transient are left alone.
 _NAMED_CARD_KINDS = (None, "needs_input", "dependency")
@@ -3371,8 +3373,11 @@ def block_task(
             if not auto_linked:
                 kind = "needs_input"
                 rekind_reason = "no_open_parent"
-                # Stranded wait: Doug clears it (red/orange headers are reserved for Kyle's steps).
-                reason = f"{STRANDED_DEPENDENCY_HEADER}\n{reason or ''}".rstrip()
+                if _WAIT_LINE_RE.search(reason or ""):
+                    rekind_reason = "structured_wait"  # board-sweep wakes it; not stranded, nobody to page
+                else:
+                    # Stranded wait: Doug clears it (red/orange headers are reserved for Kyle's steps).
+                    reason = f"{STRANDED_DEPENDENCY_HEADER}\n{reason or ''}".rstrip()
         from hermes_cli.kanban_db_block_loop import park_block_loop_enabled, route_block
         new_status, event_kind, set_sql, params, payload = route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
