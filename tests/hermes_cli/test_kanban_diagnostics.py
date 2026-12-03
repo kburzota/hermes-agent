@@ -195,6 +195,25 @@ def test_stranded_in_ready_fires_when_age_exceeds_threshold():
     assert stranded[0].data["assignee"] == "demo"
 
 
+@pytest.mark.parametrize(("attempts", "expected"), [
+    ([(60, "rate_limited", "demo")], []),
+    ([(1860, "rate_limited", "demo"), (960, "rate_limited", "demo"),
+      (60, "rate_limited", "demo")], ["provider_capacity"]),
+    ([(1860, "rate_limited", "demo"), (60, "rate_limited", "demo")], []),
+    ([(1800, "rate_limited", "demo")], ["stranded_in_ready"]),
+    ([(None, "rate_limited", "demo")], ["stranded_in_ready"]),
+    ([(60, "rate_limited", "old-assignee")], ["stranded_in_ready"]),
+    ([(120, "rate_limited", "demo"), (60, "crashed", "demo")], ["stranded_in_ready"]),
+])
+def test_ready_diagnostics_distinguish_provider_retries(attempts, expected):
+    now = 100_000
+    events = [_event("created", ts=now - 3600)]
+    runs = [dict(_run(outcome, run_id=i), profile=profile,
+                 ended_at=now - age if age is not None else None)
+            for i, (age, outcome, profile) in enumerate(attempts, start=1)]
+    assert [d.kind for d in kd.compute_task_diagnostics(_task(), events, runs, now=now)] == expected
+
+
 
 
 # ---------------------------------------------------------------------------
