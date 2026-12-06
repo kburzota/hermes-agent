@@ -86,3 +86,35 @@ async def test_an_owner_that_stalls_after_admitting_fails_the_wait_within_the_lo
             # The outer 5 s guard only stops an unbounded wait from hanging the test.
             await real_wait_for(kanban_worker_client._submit_claim(client, params, str(tmp_path / 'kanban.db')), 5)
     assert budgets == [budget] and [r['method'] for r in owner.sent] == ['kanban.run']
+
+
+class _SlowReceiptOwner(_Owner):
+    """Admits at once, then answers ``prompt.receipt`` after the scaled 30 s default."""
+
+    async def send(self, raw):
+        req = json.loads(raw)
+        self.sent.append(req)
+        status = 'running' if req['method'] == 'kanban.run' else 'terminal'
+        delay = 0 if req['method'] == 'kanban.run' else 0.12
+
+        async def answer():
+            await asyncio.sleep(delay)  # health: allow HX013 -- must land after the scaled 30 ms default budget
+            receipt = {'status': status, 'admission_id': 'a1'}
+            result = {'session_id': 's1', 'receipt': receipt} if req['method'] == 'kanban.run' else receipt
+            await self.inbox.put(json.dumps({'id': req['id'], 'result': result}))
+        asyncio.ensure_future(answer())
+
+
+@pytest.mark.asyncio
+async def test_a_slow_receipt_answer_is_awaited_not_failed(monkeypatch, tmp_path):
+    """A gateway busy settling a lost managed worker answers prompt.receipt late; not a lost connection."""
+    real_wait_for = asyncio.wait_for
+    monkeypatch.setattr(asyncio, 'wait_for', lambda fut, timeout: real_wait_for(
+        fut, None if timeout is None else timeout / 1000))
+    from gateway import session_kanban
+    monkeypatch.setattr(session_kanban, 'worker_result', lambda db, params: {'exit_code': 0, 'last_output': 'done'})
+    owner = _SlowReceiptOwner()
+    params = {'board': 'b', 'task_id': 't1', 'run_id': 1, 'claim_lock': 'lock'}
+    async with GatewayClient(owner) as client:
+        code = await kanban_worker_client._submit_claim(client, params, str(tmp_path / 'kanban.db'))
+    assert code == 0
