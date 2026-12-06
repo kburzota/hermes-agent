@@ -74,7 +74,10 @@ async def _submit_claim(client, params, board_db):
     print(f'Session: {sid}', file=sys.stderr)
     while receipt['status'] not in {'terminal', 'unknown'}:
         await asyncio.sleep(.2)
-        receipt = await client.rpc('prompt.receipt', session_id=sid, admission_id=receipt['admission_id'])
+        # Same budget as the admission answer: a gateway loop busy settling a lost managed worker
+        # answers late, and the 30 s default turned that into "Gateway connection failed" (exit 1).
+        receipt = await client.rpc('prompt.receipt', _timeout=admission_answer_budget(), session_id=sid,
+                                   admission_id=receipt['admission_id'])
     if receipt['status'] == 'unknown':
         raise GatewayClientError('Kanban execution unknown; retained by owner')
     from gateway.session_kanban import worker_result
