@@ -315,6 +315,10 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Worker exit "owner socket dropped before a verdict": the host's fault, not the card's, so it is
+# requeued like a rate limit and never counts a failure. 69 == BSD EX_UNAVAILABLE.
+KANBAN_OWNER_LOST_EXIT_CODE = 69
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""
