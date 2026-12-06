@@ -149,11 +149,11 @@ class _KanbanDispatcher:
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
         self._last_ready_nonempty = False
         self._ready_probed_on_tick = False
-        self._tick_n = 0
+        self._last_spawn: dict[str, float] = {}
         self._stalled_since: dict[str, float] = {}
         self._stall_warned_at: dict[str, float] = {}
 
-    def note_board_outcome(self, slug: str, ready: bool, spawned: bool, now: Optional[float] = None) -> bool:
+    def note_board_outcome(self, slug: str, ready: bool, spawned: bool, now: Optional[float] = None, gate: Optional[str] = None) -> bool:
         """Track boards with spawnable Ready cards but no spawns; WARN after 15 min. Returns True if warned.
 
         Silent starvation (stale caps, builder budget 0, a skipped board) otherwise
@@ -171,8 +171,8 @@ class _KanbanDispatcher:
         s = self.settings
         logger.warning(
             "kanban dispatcher: board %s has spawnable ready cards but 0 spawns for %.0f min "
-            "(max_in_progress=%s per_profile=%s review_reserved=%s; boot-time caps are stale if config changed)",
-            slug, (now - since) / 60, s.max_in_progress, s.max_in_progress_per_profile, s.review_reserved_slots)
+            "(max_in_progress=%s per_profile=%s review_reserved=%s gate=%s; boot-time caps are stale if config changed)",
+            slug, (now - since) / 60, s.max_in_progress, s.max_in_progress_per_profile, s.review_reserved_slots, gate or "none")
         return True
 
     def _board_slugs(self) -> list:
@@ -243,7 +243,7 @@ class _KanbanDispatcher:
                     ready = _kbd().has_spawnable_ready(conn)
                 except Exception:  # health: allow BLE001 -- probe only; never fail the tick
                     ready = False
-                self.note_board_outcome(slug, ready, bool(getattr(result, "spawned", None)))
+                self.note_board_outcome(slug, ready, bool(getattr(result, "spawned", None)), gate=getattr(result, "spawn_gate", None))
                 return result
         except Exception as exc:
             if self.is_corrupt_board_db_error(exc):
@@ -269,15 +269,16 @@ class _KanbanDispatcher:
         self._last_ready_nonempty = False
         results = []
         slugs = self._board_slugs()
-        # Rotate the start board: under the host-wide cap the first board would
-        # refill every freed slot and starve the rest.
-        if slugs:
-            r = self._tick_n % len(slugs)
-            slugs = slugs[r:] + slugs[:r]
-        self._tick_n += 1
+        # Least-recently-spawned board first: under the host-wide cap the first
+        # board refills every freed slot, so a quiet board's ready card waits
+        # behind at most one tick of the busy one. Ordering only; caps unchanged.
+        slugs = sorted(slugs, key=lambda x: self._last_spawn.get(x, 0.0))
         for slug in slugs:
             need_probe = not self._last_ready_nonempty
-            results.append((slug, self.tick_once_for_board(slug, probe_ready=need_probe)))
+            res = self.tick_once_for_board(slug, probe_ready=need_probe)
+            if getattr(res, "spawned", None):
+                self._last_spawn[slug] = time.monotonic()
+            results.append((slug, res))
         self._ready_probed_on_tick = True
         return results
 
