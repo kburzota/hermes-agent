@@ -41,7 +41,7 @@ def test_keepalive_pings_only_for_an_explicit_remote_url(monkeypatch):
         seen['ping'] = kw['ping_interval']
         return _Ws()
 
-    monkeypatch.setattr(gc, 'connect', fake_connect)
+    monkeypatch.setattr('websockets.asyncio.client.connect', fake_connect)
     monkeypatch.setattr(gc, 'GatewayClient', _Client)
     monkeypatch.setenv('HERMES_TUI_GATEWAY_URL', 'wss://remote.example/api/ws')
 
