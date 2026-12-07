@@ -7,6 +7,10 @@ import time
 import psutil
 
 
+# A launcher that died this long after the owner admitted it, with no bind, is not still binding.
+PREBIND_GRACE_SECONDS = 120
+
+
 def owner_reclaim_paused(conn, task_id):
     """Missing/ambiguous owner receipts never authorize another attempt."""
     marker = conn.execute(
@@ -158,8 +162,16 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
         return False
     now = int(time.time())
     expires = kb._to_epoch(row['claim_expires'])
-    if expires is None or expires >= now:
+    if expires is None:
         return False
+    if expires >= now:
+        # Unexpired claim: only a dead launcher that was admitted past the grace and never bound is
+        # released early; the 15 min claim otherwise strands the card until a sweep (and a person).
+        admitted = conn.execute(
+            "SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id=? AND e.run_id=? AND e.kind='owner_admitted'",
+            (task_id, row['current_run_id'])).fetchone()[0]
+        if admitted is None or now - admitted < PREBIND_GRACE_SECONDS:
+            return False
     heartbeat = kb._to_epoch(row['last_heartbeat_at'])
     if heartbeat is not None and now - heartbeat <= kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS:
         return False

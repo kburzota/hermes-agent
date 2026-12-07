@@ -187,7 +187,7 @@ def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board)
     dict(worker_bound=True, worker_pid=os.getpid(),
          worker_fingerprint=kbd._process_fingerprint(os.getpid())),                          # live bound interpreter
     dict(heartbeat_age=300),                                                                 # fresh heartbeat
-    dict(expires_age_seconds=-3600),                                                         # live claim
+    dict(expires_age_seconds=-3600, dead_hours=0),                                           # live claim, inside the pre-bind grace
     dict(lock_host="some-other-host", expires_age_seconds=60),                               # foreign host, inside the alias grace
     dict(owner_pid=os.getpid(), owner_birth=None),                                           # live, uncomparable owner
     dict(record_worker_pid=False),                                                           # no pid recorded
@@ -340,6 +340,7 @@ def test_interrupted_prebind_reclaim_requires_proof_of_the_current_attempt(board
         worker_fingerprint=kbd._process_fingerprint(os.getpid()) if case in {"live-worker", "live-bound"} else FINGERPRINT,
         worker_bound=case == "live-bound", card_marker=case != "unmarked",
         expires_age_seconds=-3600 if case == "unexpired" else 1,
+        dead_hours=0 if case == "unexpired" else 15,  # unexpired AND inside the pre-bind grace
         heartbeat_age=0 if case == "heartbeat" else None,
         admission=(case, None) if case in {"queued", "started", "unknown"} else ("terminal", "interrupted"),
     )
@@ -358,3 +359,17 @@ def test_interrupted_prebind_reclaim_requires_proof_of_the_current_attempt(board
     row = board.state("t_ghost")
     assert (row["status"], row["current_run_id"]) == (("ready", None) if reclaimed else ("running", run))
     assert kbd.detect_crashed_workers(board.conn) == []  # no duplicate reclaim, or unsafe fallback
+
+
+@pytest.mark.parametrize("admitted_ago, expect", [(kanban_owner_recovery.PREBIND_GRACE_SECONDS + 60, True),
+                                                  (kanban_owner_recovery.PREBIND_GRACE_SECONDS - 60, False)])
+def test_dead_launcher_with_an_unexpired_claim_is_reclaimed_after_the_grace(board, admitted_ago, expect):
+    """Dec 6 14:39: four launchers exited 'execution unknown' right after owner_admitted; each card sat
+    running until its 15 min claim lapsed and a sweep plus a person reclaimed it."""
+    board.dead_attempt(owner_pid=os.getpid(), owner_birth=process_birth(psutil.Process()),
+                             expires_age_seconds=-600, dead_hours=0, card_marker=True)
+    board.conn.execute("UPDATE task_events SET created_at=? WHERE kind='owner_admitted'", (NOW - admitted_ago,))
+    board.conn.commit()
+    assert kb.release_stale_claims(board.conn) == 0  # the claim has not lapsed: only the crash sweep may act
+    assert (len(kbd.detect_crashed_workers(board.conn)) == 1) is expect
+    assert board.state("t_ghost")["status"] == ("ready" if expect else "running")
