@@ -3253,6 +3253,8 @@ def edit_task(
 STRANDED_DEPENDENCY_HEADER = "⚪ DOUG: stranded dependency block, link its parent or unblock"
 # Same line board-sweep honors: it wakes the card once that PR is merged and zite-applied.
 _WAIT_LINE_RE = re.compile(r"^[ \t>*-]*WAIT:[ \t]*[\w.-]+/[\w.-]+#\d+[ \t]+applied\b", re.IGNORECASE | re.MULTILINE)
+# pr-chain YIELD writes this line; its wake cron resumes the card when a slot frees, so it is neither a loop nor stranded.
+_SLOT_WAIT_RE = re.compile(r"^[ \t>*-]*WAIT:[ \t]*test slot\b", re.IGNORECASE | re.MULTILINE)
 _CARD_ID_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
 # Kinds whose reason may name the card being waited on; capability/transient are left alone.
 _NAMED_CARD_KINDS = (None, "needs_input", "dependency")
@@ -3341,12 +3343,15 @@ def block_task(
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
         rekind_reason = None
+        slot_wait = bool(_SLOT_WAIT_RE.search(reason or ""))
+        if slot_wait:
+            kind = "transient"   # never rekinded to needs_input, never counted toward the block-loop park
         # A reason that names the card it waits on becomes a real parent link,
         # so the wait clears itself instead of sitting until a human unblocks.
         # Any unlinkable id (other board, unknown, cycle) keeps it a human block.
         named_open: list[str] = []
         named_not_linked: dict[str, str] = {}
-        if link_named and kind in _NAMED_CARD_KINDS:
+        if link_named and not slot_wait and kind in _NAMED_CARD_KINDS:
             named_open, named_not_linked, named_done = named_cards(conn, task_id, reason)
             if named_done and not named_open and not named_not_linked:
                 raise BlockerCleared(f"blocker cleared: {', '.join(named_done)} already done; keep working")
@@ -3385,7 +3390,7 @@ def block_task(
         from hermes_cli.kanban_db_block_loop import park_block_loop_enabled, route_block
         new_status, event_kind, set_sql, params, payload = route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
-            prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            prev_recurrences=0 if slot_wait else int(_row_get(cur_row, "block_recurrences") or 0),
             loop_landing="blocked" if park_block_loop_enabled() else "triage",
         )
         if auto_linked or named_open:

@@ -83,3 +83,17 @@ def test_wait_line_without_parent_is_not_stranded(kanban_home: Path) -> None:
         # board-sweep wakes it on the zite-applied record: unblock must work
         assert kb.unblock_task(conn, tid)
         assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_slot_wait_never_parks_or_rekinds(kanban_home: Path) -> None:
+    reason = "HOLD\nWAIT: test slot"
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, "waiter")
+        for kind in ("transient", "dependency", "transient", "transient"):
+            assert kb.block_task(conn, tid, reason=reason, kind=kind)
+            t = kb.get_task(conn, tid)
+            assert (t.status, t.block_kind, t.block_recurrences) == ("blocked", "transient", 1)
+            assert _last_blocked(conn, tid).get("parked") is None
+            assert kb.STRANDED_DEPENDENCY_HEADER not in (_last_blocked(conn, tid)["reason"])
+            assert kb.unblock_task(conn, tid)
+            conn.execute("UPDATE tasks SET status='running' WHERE id=?", (tid,))
