@@ -300,9 +300,10 @@ async def connect_gateway(endpoint=None, subject=None):
     try:
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
-        # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout.
+        # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout. Loopback needs no keepalive
+        # (the kernel signals a dead peer); an explicit remote URL keeps pings for half-open links.
         async with connect(url, subprotocols=protocols, open_timeout=10, max_size=8 * 1024 * 1024,
-                           proxy=None) as ws:
+                           proxy=None, ping_interval=20 if remote else None) as ws:
             if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
             async with GatewayClient(ws) as client:

@@ -259,6 +259,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("clean_exit", 0)
     if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
         return ("rate_limited", code)
+    if code == _kb.KANBAN_OWNER_LOST_EXIT_CODE:
+        return ("owner_lost", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
@@ -1129,6 +1131,16 @@ def _classify_dead_worker_exit(
             f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
             "rate_limited",
             {"pid": pid, "claimer": claimer, "exit_code": code},
+            rate_limited=True,
+        )
+    if kind == "owner_lost":
+        # The owner socket dropped mid-submit (host load or restart), not a card failure; an attempt
+        # the owner already admitted is held by ``owner_reclaim_blocked`` before we get here.
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} lost the gateway owner connection — requeued without counting a failure",
+            "rate_limited",
+            {"pid": pid, "claimer": claimer, "exit_code": code, "exit_kind": kind},
             rate_limited=True,
         )
     if kind == "terminal_provider":

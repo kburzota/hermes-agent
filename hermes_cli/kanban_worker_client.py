@@ -115,7 +115,12 @@ def _submit():
         return asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
-        return 1
+        from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
+        from hermes_cli.kanban_db import KANBAN_OWNER_LOST_EXIT_CODE
+        # A hang-up is the transport's failure; a received refusal (GatewayRPCError) stays a failure.
+        lost = isinstance(exc, GatewayClientError) and not isinstance(exc, GatewayRPCError) \
+            and 'disconnected' in str(exc)
+        return KANBAN_OWNER_LOST_EXIT_CODE if lost else 1
 
 
 if __name__ == '__main__':
