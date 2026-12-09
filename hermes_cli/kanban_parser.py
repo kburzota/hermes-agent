@@ -210,6 +210,10 @@ _SPECS = [
         _arg("--provider", dest="provider_override",
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
+        _arg("--fallback", action="append", metavar="PROVIDER:MODEL",
+             help="Fallback for this card only (repeatable). Replaces the profile chain; on a board "
+                  "with a provider_policy it must be listed in allow_fallback.",
+             ),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",

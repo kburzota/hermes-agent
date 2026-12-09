@@ -632,6 +632,7 @@ class Task:
     toolsets: Optional[list] = None          # None = the profile's CLI toolsets
     model_override: Optional[str] = None
     provider_override: Optional[str] = None  # provider ``model_override`` belongs to
+    fallback_override: Optional[list] = None  # ["provider:model", ...]; NULL = profile/board default
     reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
     # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
     max_retries: Optional[int] = None
@@ -651,6 +652,7 @@ class Task:
         parsed = _json_or(g("skills"))
         skills_value = [str(s) for s in parsed if s] if isinstance(parsed, list) else None
         pinned = _json_or(g("toolsets"))
+        fb = _json_or(g("fallback_override"))
         return cls(
             **{col: _lossy_text(row[col]) for col in _TASK_REQUIRED_COLUMNS},
             **{col: _to_epoch(g(col)) for col in _TASK_EPOCH_COLUMNS},  # outside writers may store text: epoch or None
@@ -662,6 +664,7 @@ class Task:
             last_failure_error=g("last_failure_error", g("last_spawn_error")),
             skills=skills_value,
             toolsets=[str(t) for t in pinned if t] or None if isinstance(pinned, list) else None,
+            fallback_override=[str(f) for f in fb if f] or None if isinstance(fb, list) else None,
             goal_mode=bool(g("goal_mode")),
             block_recurrences=int(g("block_recurrences") or 0),
         )
@@ -845,6 +848,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- worker resolves the model against the right backend instead of the
     -- profile's configured provider. NULL = profile provider.
     provider_override    TEXT,
+    -- JSON array of "provider:model" fallback entries for this card; NULL = profile chain
+    -- (or none on a board with a provider_policy). See card_fallback_chain.
+    fallback_override    TEXT,
     -- Per-task reasoning effort for the worker (minimal|low|medium|high|
     -- xhigh|max|ultra, or 'none' for thinking off). When set, the dispatcher
     -- passes --reasoning <level> so the worker runs at that depth regardless
@@ -1094,6 +1100,60 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return model, provider
 
 
+def board_provider_policy(board: Optional[str]) -> Optional[dict]:
+    """``board.json`` ``provider_policy`` (``providers``, ``allow_fallback``), or None.
+
+    A board with a policy ignores the assignee's profile ``fallback_providers``: a card runs
+    on a listed provider and falls back only to an entry the card itself carries."""
+    pol = _board_meta_for(board).get("provider_policy")
+    return pol if isinstance(pol, dict) else None
+
+
+def _fallback_specs(specs) -> list[str]:
+    out = []
+    for s in ([specs] if isinstance(specs, str) else list(specs or ())):
+        s = str(s).strip()
+        prov, _, model = s.partition(":")
+        if not prov.strip() or not model.strip():
+            raise ValueError(f"fallback must be provider:model, got {s!r}")
+        out.append(f"{prov.strip()}:{model.strip()}")
+    return list(dict.fromkeys(out))
+
+
+def _allowed_fallback(policy: dict) -> set[str]:
+    return {f"{e.get('provider')}:{e.get('model')}" for e in policy.get("allow_fallback") or ()
+            if isinstance(e, dict)}
+
+
+def validate_card_fallback(board: Optional[str], specs, provider_override: Optional[str] = None) -> list[str]:
+    """Normalized ``provider:model`` list for a new card. On a policy board every entry must be in
+    ``allow_fallback`` and a pinned provider must be in ``providers``; else ValueError."""
+    chain = _fallback_specs(specs)
+    policy = board_provider_policy(board)
+    if policy:
+        bad = [c for c in chain if c not in _allowed_fallback(policy)]
+        if bad:
+            raise ValueError(f"fallback {bad} is not allowed on this board (provider_policy.allow_fallback)")
+        if provider_override and policy.get("providers") and provider_override not in policy["providers"]:
+            raise ValueError(f"provider {provider_override!r} is not allowed on this board (provider_policy.providers)")
+    return chain
+
+
+def card_fallback_chain(board: Optional[str], task: Task) -> Optional[list[dict]]:
+    """Fallback chain a card's worker runs with, or None to keep the profile's.
+
+    No policy and no override: None. Policy board: only the card's override entries that are still
+    in ``allow_fallback`` (withdrawing the allow entry drops the override at dispatch), else []."""
+    policy = board_provider_policy(board)
+    chain = list(task.fallback_override or ())
+    if policy:
+        allowed = _allowed_fallback(policy)
+        chain = [c for c in chain if c in allowed]
+    elif not chain:
+        return None
+    return [dict(zip(("provider", "model"), c.split(":", 1))) for c in chain]
+
+
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
     if assignee is None:
@@ -1252,6 +1312,7 @@ def create_task(
     toolsets: Optional[Iterable[str]] = None,
     max_retries: Optional[int] = None, model_override: Optional[str] = None,
     provider_override: Optional[str] = None, reasoning_effort: Optional[str] = None,
+    fallback: Optional[Iterable[str]] = None,
     goal_mode: bool = False, goal_max_turns: Optional[int] = None, initial_status: str = "running",
     session_id: Optional[str] = None, board: Optional[str] = None, project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
@@ -1282,6 +1343,7 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    fallback_list = validate_card_fallback(board, fallback, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1360,9 +1422,9 @@ def create_task(
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
                         skills, toolsets, max_retries, model_override, provider_override,
-                        reasoning_effort,
+                        reasoning_effort, fallback_override,
                         goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1372,6 +1434,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         json.dumps(toolsets_list) if toolsets_list else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
+                        json.dumps(fallback_list) if fallback_list else None,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
                     ),
                 )
@@ -1396,6 +1459,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "fallback_override": fallback_list or None,
                     },
                 )
                 if task_status == "blocked":
