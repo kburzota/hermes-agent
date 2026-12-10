@@ -535,6 +535,11 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the profile's provider and will fail if it belongs "
                 "to a different one. Requires 'model'."
         )),
+        "fallback": {"type": "array", "items": {"type": "string"}, "description": (
+                "Fallback chain for this card only, as 'provider:model' entries. Replaces the "
+                "profile's chain; on a board with a provider_policy each entry must be in the "
+                "board's allow_fallback or creation is refused."
+        )},
     },
     ["title", "assignee"],
 )
