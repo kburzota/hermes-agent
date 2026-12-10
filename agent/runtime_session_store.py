@@ -118,8 +118,9 @@ class _OwnerLink:
         return reply
 
 
-# A loaded owner (load 300+) took >20 s to answer; 90 s outlasts that burst without hanging a dead owner for long.
-OWNER_REPLY_TIMEOUT = 90
+# Outlast the owner's own liveness watchdog (3 strikes x (30 s + 10 s) = 120 s of loop stall): an owner
+# that recovers must not lose its workers, and a wedged one exits, closing this socket, which ends the wait.
+OWNER_REPLY_TIMEOUT = 130
 
 
 class WorkerRPC:
