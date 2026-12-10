@@ -121,3 +121,12 @@ def test_set_model_provider_escapes_policy(env):
         t = kb.get_task(conn, t.id)
     p = _policy(env, "client", t, PROFILE_CFG)
     assert (p.provider, p.model) == ("claude-p", "claude-sonnet-5-5")
+
+
+def test_fenced_worker_cannot_name_other_board(env, monkeypatch):
+    pin = kb.board_dir("open") / "kanban.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pin))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    with pytest.raises(ValueError, match="not the board this worker writes to"):
+        kb.validate_card_fallback("client", [CHAIN])
+    assert kb.validate_card_fallback("open", [CHAIN]) == [CHAIN]

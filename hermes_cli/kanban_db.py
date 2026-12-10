@@ -1129,6 +1129,13 @@ def validate_card_fallback(board: Optional[str], specs, provider_override: Optio
     """Normalized ``provider:model`` list for a new card. On a policy board every entry must be in
     ``allow_fallback`` and a pinned provider must be in ``providers``; else ValueError."""
     chain = _fallback_specs(specs)
+    slug = _explicit_board_slug(board)
+    pin = os.environ.get("HERMES_KANBAN_DB", "").strip()
+    if slug and pin and _explicit_board_intent_pinned():
+        own = (kanban_home() / "kanban.db") if slug == DEFAULT_BOARD else board_dir(slug) / "kanban.db"
+        if Path(pin).expanduser() != own:  # fenced worker: the card lands on its pin, not on `board`
+            raise ValueError(f"board {slug!r} is not the board this worker writes to; "
+                             "a fenced worker cannot create a card on another board")
     policy = board_provider_policy(board)
     if policy:
         bad = [c for c in chain if c not in _allowed_fallback(policy)]
