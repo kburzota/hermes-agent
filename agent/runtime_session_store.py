@@ -118,6 +118,11 @@ class _OwnerLink:
         return reply
 
 
+# Outlast the owner's own liveness watchdog (3 strikes x (30 s + 10 s) = 120 s of loop stall): an owner
+# that recovers must not lose its workers, and a wedged one exits, closing this socket, which ends the wait.
+OWNER_REPLY_TIMEOUT = 130
+
+
 class WorkerRPC:
     """Bounded authenticated calls to an existing owner; never starts a daemon.
 
@@ -201,7 +206,7 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(OWNER_REPLY_TIMEOUT)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
