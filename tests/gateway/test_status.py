@@ -1502,6 +1502,7 @@ class TestLaunchdPlistRespawnGovernance:
         assert "<key>ThrottleInterval</key>" in plist
         assert "<key>ExitTimeOut</key>" in plist
         assert "<key>KeepAlive</key>" in plist
+        assert "<key>ProcessType</key>\n    <string>Interactive</string>" in plist
 
     def test_plist_exit_timeout_uses_full_gui_domain_clamp(self, tmp_path, monkeypatch):
         """launchd's gui domain clamps ExitTimeOut at 60s; ask for all of it.

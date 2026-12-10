@@ -133,7 +133,8 @@ def start_loop_liveness_watchdog(
             _write_watchdog_dump(
                 get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
                 snapshot={"strikes": strikes, "probe_interval_s": probe_interval},
-                event="loop_liveness_watchdog_fired")
+                event="loop_liveness_watchdog_fired",
+                loop_thread_id=getattr(loop, "_thread_id", None))  # private asyncio attr; None -> main thread
             if stop_event.is_set():
                 return
             _mark_exited_quietly(exit_code, "loop_liveness_watchdog")
@@ -238,15 +239,31 @@ def resolve_shutdown_watchdog_delay(
     return _coerce_float(drain_timeout, 0.0) + grace
 
 
+def _loop_thread_stack(loop_thread_id: Optional[int]) -> str:
+    """Readable stack of the (stalled) event-loop thread, so the dump names its own cause before the
+    all-threads faulthandler wall. Falls back to the main thread when the loop's thread is unknown."""
+    import traceback
+    tid = loop_thread_id if loop_thread_id is not None else threading.main_thread().ident
+    frame = sys._current_frames().get(tid)
+    if frame is None:
+        return f"(no frame for loop thread {tid})\n"
+    return f"event-loop thread {tid}:\n" + "".join(traceback.format_stack(frame))
+
+
 def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[dict[str, Any]],
-                         event: str = "shutdown_watchdog_fired") -> None:
+                         event: str = "shutdown_watchdog_fired",
+                         loop_thread_id: Optional[int] = None) -> None:
     """Best-effort faulthandler + metadata dump before hard-exit (file, then stderr)."""
     header = {"event": event, "pid": os.getpid(), "delay_s": delay_s,
               "fired_at": datetime.now(UTC).isoformat(), "snapshot": snapshot or {}}
     with contextlib.suppress(OSError):  # unwritable dir: skip only the file copy, stderr still runs
         dump_path.parent.mkdir(parents=True, exist_ok=True)
+    loop_stack = ""
+    with contextlib.suppress(Exception):
+        loop_stack = _loop_thread_stack(loop_thread_id)
     with contextlib.suppress(Exception), open(dump_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(header, default=str) + "\n--- faulthandler dump (all threads) ---\n")
+        fh.write(json.dumps(header, default=str) + "\n--- stalled event-loop thread ---\n" + loop_stack)
+        fh.write("--- faulthandler dump (all threads) ---\n")
         fh.flush()
         try:
             faulthandler.dump_traceback(file=fh, all_threads=True)
@@ -256,7 +273,7 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
         fh.flush()
     with contextlib.suppress(Exception):  # stderr too: journald/launchd get it if disk is wedged
         sys.stderr.write(f"Gateway {event.replace('_', ' ')} after {delay_s:.0f}s "
-                         f"(pid={os.getpid()}); dumping all thread stacks.\n")
+                         f"(pid={os.getpid()}); dumping all thread stacks.\n{loop_stack}")
         sys.stderr.flush()
         faulthandler.dump_traceback(all_threads=True)
 
