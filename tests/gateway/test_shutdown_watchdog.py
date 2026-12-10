@@ -73,6 +73,28 @@ def test_arm_shutdown_watchdog_fires_with_dump_and_exit(tmp_path):
     assert get_shutdown_watchdog_dump_path(tmp_path).name == "gateway-shutdown-watchdog.log"
 
 
+def test_dump_names_stalled_loop_thread_before_faulthandler(tmp_path):
+    from gateway.shutdown_watchdog import _write_watchdog_dump
+    release, ready = threading.Event(), threading.Event()
+
+    def stalled_in_marker():
+        ready.set()
+        release.wait(10)
+
+    t = threading.Thread(target=stalled_in_marker)
+    t.start()
+    ready.wait(5)
+    dump = tmp_path / "d.log"
+    try:
+        _write_watchdog_dump(dump, delay_s=1, snapshot=None, loop_thread_id=t.ident)
+    finally:
+        release.set()
+        t.join()
+    text = dump.read_text(encoding="utf-8")
+    assert "stalled event-loop thread" in text
+    assert text.index("stalled_in_marker") < text.index("faulthandler dump")
+
+
 
 
 async def _run_heartbeat_until_payload(tmp_path, timeout_s=10.0):
