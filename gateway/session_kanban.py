@@ -77,6 +77,9 @@ def build_kanban_policy(connection, params, config):
         if (task.provider_override or mc.get('provider')) not in pol['providers']:
             # A GPT-primary profile, or a card pinned to a disallowed provider, runs Claude here.
             params_policy.update(provider=pol['providers'][0], model=(None if task.provider_override else task.model_override) or 'claude-sonnet-5-5')
+            config = {**config, 'model': {**mc, 'default': params_policy['model']}}  # keep model.default off the replaced GPT name
+    if chain is not None:  # the worker's frozen config is what aux and pre-agent fallback walk
+        config = {**config, 'fallback_providers': chain, 'fallback_model': None}
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
     if task.toolsets and not set(policy.toolsets) <= profile:

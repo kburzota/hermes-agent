@@ -66,6 +66,13 @@ def test_policy_board_strips_profile_chain(env):
     assert _chain(_policy(env, "client", _card(env, "client"), PROFILE_CFG)) is None
 
 
+def test_policy_board_worker_config_has_no_profile_chain(env):
+    p = _policy(env, "client", _card(env, "client"), PROFILE_CFG)
+    assert p.config()["fallback_providers"] == []
+    t = _card(env, "client", fallback=[CHAIN])
+    assert _policy(env, "client", t, PROFILE_CFG).config()["fallback_providers"] == [{"provider": "openai-codex", "model": "gpt-6.2-sol"}]
+
+
 def test_card_override_is_the_chain_on_policy_board(env):
     t = _card(env, "client", fallback=[CHAIN])
     assert t.fallback_override == [CHAIN]
@@ -92,6 +99,7 @@ def test_gpt_primary_profile_runs_claude_on_policy_board(env):
     cfg = {"model": {"default": "gpt-6.2-sol", "provider": "openai-codex"}}
     policy = _policy(env, "client", _card(env, "client"), cfg)
     assert policy.provider == "claude-p" and policy.model == "claude-sonnet-5-5"
+    assert policy.config()["model"]["default"] == "claude-sonnet-5-5"
 
 
 def test_open_board_keeps_profile_chain_and_accepts_override(env):
