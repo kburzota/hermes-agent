@@ -155,6 +155,10 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    spawn_gate: Optional[str] = None
+    """Why a tick with ready cards could spawn nothing: ``max_spawn``,
+    ``host_cap`` (max_in_progress full) or ``builder_reserve`` (builder slots
+    taken; the rest are held for review cards). Surfaced in the stall WARN."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -255,6 +259,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("clean_exit", 0)
     if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
         return ("rate_limited", code)
+    if code == _kb.KANBAN_OWNER_LOST_EXIT_CODE:
+        return ("owner_lost", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
@@ -1125,6 +1131,16 @@ def _classify_dead_worker_exit(
             f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
             "rate_limited",
             {"pid": pid, "claimer": claimer, "exit_code": code},
+            rate_limited=True,
+        )
+    if kind == "owner_lost":
+        # The owner socket dropped mid-submit (host load or restart), not a card failure; an attempt
+        # the owner already admitted is held by ``owner_reclaim_blocked`` before we get here.
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} lost the gateway owner connection — requeued without counting a failure",
+            "rate_limited",
+            {"pid": pid, "claimer": claimer, "exit_code": code, "exit_kind": kind},
             rate_limited=True,
         )
     if kind == "terminal_provider":
@@ -2339,12 +2355,14 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
+            result.spawn_gate = "max_spawn"
             return False, None
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
+            result.spawn_gate = "host_cap"
             return False, None
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
@@ -2512,6 +2530,8 @@ def _dispatch_once_locked(
         builders_running = count_running_tasks(conn, True) + count_running_tasks_other_boards(board, True)
         builder_budget = max(max_in_progress - review_reserved_slots - builders_running, 0)
         ready_rows = sorted(ready_rows, key=lambda r: not is_review_title(r["title"]))  # stable: review cards first
+        if builder_budget == 0:
+            result.spawn_gate = "builder_reserve"
     spawned = 0
     builders_spawned = 0
     for row in ready_rows:
@@ -2534,6 +2554,7 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
             builders_spawned += is_builder
+            result.spawn_gate = None
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop

@@ -708,6 +708,29 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     if age_seconds < threshold_seconds:
         return []
 
+    from hermes_cli.kanban_db import _to_epoch
+
+    # A closed rate-limited run proves the dispatcher reached this assignee.
+    retry_ends: list[int] = []
+    for run in sorted(runs, key=lambda r: int(_task_field(r, "id") or 0), reverse=True):
+        if _task_field(run, "outcome") != "rate_limited" or _task_field(run, "profile") != assignee:
+            break
+        ended = _to_epoch(_task_field(run, "ended_at"))
+        previous = retry_ends[-1] if retry_ends else now
+        if ended is None or ended < last_ready_ts or not 0 <= previous - ended < threshold_seconds:
+            break
+        retry_ends.append(ended)
+    if retry_ends:
+        if retry_ends[0] - retry_ends[-1] < threshold_seconds:
+            return []
+        return [Diagnostic(
+            kind="provider_capacity", severity="warning",
+            title="Provider rate limiting persists across retries",
+            detail="The dispatcher is claiming this task, but attempts keep ending rate-limited. "
+                   "Check provider capacity rather than reassigning the card as stranded.",
+            first_seen_at=retry_ends[-1], last_seen_at=retry_ends[0], count=len(retry_ends),
+        )]
+
     age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"
     # Escalate with age: <2x threshold warning, 2x-6x error, >6x critical.
     if age_seconds >= threshold_seconds * 6:
@@ -725,7 +748,8 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     return [Diagnostic(
         kind="stranded_in_ready", severity=severity,
         title=f"Ready for {age_str} with no worker",
-        detail=f"This task has been ready for {age_str} but nothing has claimed it. Common causes: "
+        detail=f"This task's Ready wait is {age_str}, and it has no active claim or recent "
+               f"provider retry. Common causes: "
                f"assignee {assignee!r} is misspelled, the profile was deleted, or the external worker "
                f"pool for this lane is down. Confirm the assignee is correct and that a worker is "
                f"actually polling for it.",

@@ -452,6 +452,11 @@ def generate_launchd_plist() -> str:
     <key>ThrottleInterval</key>
     <integer>30</integer>
 
+    <!-- Interactive keeps launchd from demoting the gateway under CPU contention
+         (the default Standard class starved the event loop into watchdog restarts). -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
     <key>ExitTimeOut</key>
     <integer>60</integer>
 {nofile_block}

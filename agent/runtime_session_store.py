@@ -19,6 +19,9 @@ import threading
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
+# Dialing the owner (discovery, identify, websocket handshake). A gateway loop that stalled ~30 s at
+# 14:39 on Dec 6 failed four workers' 5 s handshakes: each exited before worker_bound.
+OWNER_CONNECT_TIMEOUT = 30
 
 _worker_process = False
 
@@ -144,7 +147,7 @@ class WorkerRPC:
         from websockets.sync.client import connect
         # A served secondary has no socket; its multiplexer's descriptor names it.
         from hermes_cli.gateway_runtime import discover_gateway_endpoint
-        discovery = discover_gateway_endpoint(self.home, timeout=5)
+        discovery = discover_gateway_endpoint(self.home, timeout=OWNER_CONNECT_TIMEOUT)
         from gateway.drain_control import RESTART_WAIT_REASON
         # A worker spawned just before a restart's after-turn wait has no cached endpoint; that wait
         # still serves it (its card runs to completion), so dial the endpoint discovery reports.
@@ -155,7 +158,7 @@ class WorkerRPC:
             raise WorkerPersistenceError('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
-        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)
+        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=OWNER_CONNECT_TIMEOUT)
         if descriptor.get('pid') == os.getpid():
             raise WorkerPersistenceError('synchronous_self_rpc')
         ticket = _session_ticket(self.home, endpoint, purpose='worker-adoption')
@@ -163,7 +166,7 @@ class WorkerRPC:
         # The owner is loopback, like connect_gateway's peer: an inherited HTTPS_PROXY must not carry it.
         # No library keepalive: its pong deadline would run independently of (and could fail) a call
         # inside its receipt budget; that budget and the observed close are the liveness checks.
-        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=5, close_timeout=1,
+        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=OWNER_CONNECT_TIMEOUT, close_timeout=1,
                                        max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
         return self.link
 

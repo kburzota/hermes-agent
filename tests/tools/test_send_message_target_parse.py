@@ -597,3 +597,9 @@ def test_unknown_platform_that_left_core_names_its_install_command(tmp_path, mon
     assert "`hermes plugins install homeassistant`" in err
     _, _, _, err = _resolve_platform_config("nosuchplatform", GatewayConfig())
     assert err == "Unknown or unregistered plugin platform: nosuchplatform"
+
+
+def test_mattermost_channel_thread_target_keeps_thread() -> None:
+    chan, root = "3415rjk7afgkmp1io6qk38smuc", "16hpxnqmijfkmcffqht57ppyco"
+
+    assert _parse_target_ref("mattermost", f"{chan}:{root}") == (chan, root, True)

@@ -315,6 +315,10 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Worker exit "owner socket dropped before a verdict": the host's fault, not the card's, so it is
+# requeued like a rate limit and never counts a failure. 69 == BSD EX_UNAVAILABLE.
+KANBAN_OWNER_LOST_EXIT_CODE = 69
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""
@@ -628,6 +632,7 @@ class Task:
     toolsets: Optional[list] = None          # None = the profile's CLI toolsets
     model_override: Optional[str] = None
     provider_override: Optional[str] = None  # provider ``model_override`` belongs to
+    fallback_override: Optional[list] = None  # ["provider:model", ...]; NULL = profile/board default
     reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
     # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
     max_retries: Optional[int] = None
@@ -647,6 +652,7 @@ class Task:
         parsed = _json_or(g("skills"))
         skills_value = [str(s) for s in parsed if s] if isinstance(parsed, list) else None
         pinned = _json_or(g("toolsets"))
+        fb = _json_or(g("fallback_override"))
         return cls(
             **{col: _lossy_text(row[col]) for col in _TASK_REQUIRED_COLUMNS},
             **{col: _to_epoch(g(col)) for col in _TASK_EPOCH_COLUMNS},  # outside writers may store text: epoch or None
@@ -658,6 +664,7 @@ class Task:
             last_failure_error=g("last_failure_error", g("last_spawn_error")),
             skills=skills_value,
             toolsets=[str(t) for t in pinned if t] or None if isinstance(pinned, list) else None,
+            fallback_override=[str(f) for f in fb if f] or None if isinstance(fb, list) else None,
             goal_mode=bool(g("goal_mode")),
             block_recurrences=int(g("block_recurrences") or 0),
         )
@@ -841,6 +848,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- worker resolves the model against the right backend instead of the
     -- profile's configured provider. NULL = profile provider.
     provider_override    TEXT,
+    -- JSON array of "provider:model" fallback entries for this card; NULL = profile chain
+    -- (or none on a board with a provider_policy). See card_fallback_chain.
+    fallback_override    TEXT,
     -- Per-task reasoning effort for the worker (minimal|low|medium|high|
     -- xhigh|max|ultra, or 'none' for thinking off). When set, the dispatcher
     -- passes --reasoning <level> so the worker runs at that depth regardless
@@ -1090,6 +1100,67 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return model, provider
 
 
+def board_provider_policy(board: Optional[str]) -> Optional[dict]:
+    """``board.json`` ``provider_policy`` (``providers``, ``allow_fallback``), or None.
+
+    A board with a policy ignores the assignee's profile ``fallback_providers``: a card runs
+    on a listed provider and falls back only to an entry the card itself carries."""
+    pol = _board_meta_for(board).get("provider_policy")
+    return pol if isinstance(pol, dict) else None
+
+
+def _fallback_specs(specs) -> list[str]:
+    out = []
+    for s in ([specs] if isinstance(specs, str) else list(specs or ())):
+        s = str(s).strip()
+        prov, _, model = s.partition(":")
+        if not prov.strip() or not model.strip():
+            raise ValueError(f"fallback must be provider:model, got {s!r}")
+        out.append(f"{prov.strip()}:{model.strip()}")
+    return list(dict.fromkeys(out))
+
+
+def _allowed_fallback(policy: dict) -> set[str]:
+    return {f"{e.get('provider')}:{e.get('model')}" for e in policy.get("allow_fallback") or ()
+            if isinstance(e, dict)}
+
+
+def validate_card_fallback(board: Optional[str], specs, provider_override: Optional[str] = None) -> list[str]:
+    """Normalized ``provider:model`` list for a new card. On a policy board every entry must be in
+    ``allow_fallback`` and a pinned provider must be in ``providers``; else ValueError."""
+    chain = _fallback_specs(specs)
+    slug = _explicit_board_slug(board)
+    pin = os.environ.get("HERMES_KANBAN_DB", "").strip()
+    if slug and pin and _explicit_board_intent_pinned():
+        own = (kanban_home() / "kanban.db") if slug == DEFAULT_BOARD else board_dir(slug) / "kanban.db"
+        if Path(pin).expanduser() != own:  # fenced worker: the card lands on its pin, not on `board`
+            raise ValueError(f"board {slug!r} is not the board this worker writes to; "
+                             "a fenced worker cannot create a card on another board")
+    policy = board_provider_policy(board)
+    if policy:
+        bad = [c for c in chain if c not in _allowed_fallback(policy)]
+        if bad:
+            raise ValueError(f"fallback {bad} is not allowed on this board (provider_policy.allow_fallback)")
+        if provider_override and policy.get("providers") and provider_override not in policy["providers"]:
+            raise ValueError(f"provider {provider_override!r} is not allowed on this board (provider_policy.providers)")
+    return chain
+
+
+def card_fallback_chain(board: Optional[str], task: Task) -> Optional[list[dict]]:
+    """Fallback chain a card's worker runs with, or None to keep the profile's.
+
+    No policy and no override: None. Policy board: only the card's override entries that are still
+    in ``allow_fallback`` (withdrawing the allow entry drops the override at dispatch), else []."""
+    policy = board_provider_policy(board)
+    chain = list(task.fallback_override or ())
+    if policy:
+        allowed = _allowed_fallback(policy)
+        chain = [c for c in chain if c in allowed]
+    elif not chain:
+        return None
+    return [dict(zip(("provider", "model"), c.split(":", 1))) for c in chain]
+
+
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
     if assignee is None:
@@ -1248,6 +1319,7 @@ def create_task(
     toolsets: Optional[Iterable[str]] = None,
     max_retries: Optional[int] = None, model_override: Optional[str] = None,
     provider_override: Optional[str] = None, reasoning_effort: Optional[str] = None,
+    fallback: Optional[Iterable[str]] = None,
     goal_mode: bool = False, goal_max_turns: Optional[int] = None, initial_status: str = "running",
     session_id: Optional[str] = None, board: Optional[str] = None, project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
@@ -1278,6 +1350,7 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    fallback_list = validate_card_fallback(board, fallback, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1356,9 +1429,9 @@ def create_task(
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
                         skills, toolsets, max_retries, model_override, provider_override,
-                        reasoning_effort,
+                        reasoning_effort, fallback_override,
                         goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1368,6 +1441,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         json.dumps(toolsets_list) if toolsets_list else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
+                        json.dumps(fallback_list) if fallback_list else None,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
                     ),
                 )
@@ -1392,6 +1466,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "fallback_override": fallback_list or None,
                     },
                 )
                 if task_status == "blocked":
@@ -3247,6 +3322,10 @@ def edit_task(
 
 
 STRANDED_DEPENDENCY_HEADER = "⚪ DOUG: stranded dependency block, link its parent or unblock"
+# Same line board-sweep honors: it wakes the card once that PR is merged and zite-applied.
+_WAIT_LINE_RE = re.compile(r"^[ \t>*-]*WAIT:[ \t]*[\w.-]+/[\w.-]+#\d+[ \t]+applied\b", re.IGNORECASE | re.MULTILINE)
+# pr-chain YIELD writes this line; its wake cron resumes the card when a slot frees, so it is neither a loop nor stranded.
+_SLOT_WAIT_RE = re.compile(r"^[ \t>*-]*WAIT:[ \t]*test slot\b", re.IGNORECASE | re.MULTILINE)
 _CARD_ID_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
 # Kinds whose reason may name the card being waited on; capability/transient are left alone.
 _NAMED_CARD_KINDS = (None, "needs_input", "dependency")
@@ -3335,12 +3414,15 @@ def block_task(
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
         rekind_reason = None
+        slot_wait = bool(_SLOT_WAIT_RE.search(reason or ""))
+        if slot_wait:
+            kind = "transient"   # never rekinded to needs_input, never counted toward the block-loop park
         # A reason that names the card it waits on becomes a real parent link,
         # so the wait clears itself instead of sitting until a human unblocks.
         # Any unlinkable id (other board, unknown, cycle) keeps it a human block.
         named_open: list[str] = []
         named_not_linked: dict[str, str] = {}
-        if link_named and kind in _NAMED_CARD_KINDS:
+        if link_named and not slot_wait and kind in _NAMED_CARD_KINDS:
             named_open, named_not_linked, named_done = named_cards(conn, task_id, reason)
             if named_done and not named_open and not named_not_linked:
                 raise BlockerCleared(f"blocker cleared: {', '.join(named_done)} already done; keep working")
@@ -3371,12 +3453,15 @@ def block_task(
             if not auto_linked:
                 kind = "needs_input"
                 rekind_reason = "no_open_parent"
-                # Stranded wait: Doug clears it (red/orange headers are reserved for Kyle's steps).
-                reason = f"{STRANDED_DEPENDENCY_HEADER}\n{reason or ''}".rstrip()
+                if _WAIT_LINE_RE.search(reason or ""):
+                    rekind_reason = "structured_wait"  # board-sweep wakes it; not stranded, nobody to page
+                else:
+                    # Stranded wait: Doug clears it (red/orange headers are reserved for Kyle's steps).
+                    reason = f"{STRANDED_DEPENDENCY_HEADER}\n{reason or ''}".rstrip()
         from hermes_cli.kanban_db_block_loop import park_block_loop_enabled, route_block
         new_status, event_kind, set_sql, params, payload = route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
-            prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            prev_recurrences=0 if slot_wait else int(_row_get(cur_row, "block_recurrences") or 0),
             loop_landing="blocked" if park_block_loop_enabled() else "triage",
         )
         if auto_linked or named_open:

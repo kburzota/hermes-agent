@@ -50,7 +50,8 @@ def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
 
 @pytest.mark.parametrize(
     "rc, event, failure_counted",
-    [(0, "protocol_violation", False), (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "rate_limited", False)],
+    [(0, "protocol_violation", False), (kb.KANBAN_RATE_LIMIT_EXIT_CODE, "rate_limited", False),
+     (kb.KANBAN_OWNER_LOST_EXIT_CODE, "rate_limited", False)],
 )
 def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, failure_counted):
     """Empty reap registry + exit trailer in the log: a clean exit is the protocol violation
@@ -144,3 +145,23 @@ def test_exit_single_query_writes_trailer_only_for_kanban_workers(monkeypatch, c
         exit_single_query(kb.KANBAN_RATE_LIMIT_EXIT_CODE)
     assert exc.value.code == kb.KANBAN_RATE_LIMIT_EXIT_CODE
     assert f"{KANBAN_WORKER_EXIT_TRAILER}{kb.KANBAN_RATE_LIMIT_EXIT_CODE}" in capsys.readouterr().err
+
+
+def test_worker_exits_owner_lost_code_on_hangup(monkeypatch):
+    """A dropped owner socket exits 69 (no failure counted); an owner refusal stays rc 1."""
+    import sys, types
+    # The module's first import is the process bootstrap, which must not run against the real home.
+    monkeypatch.setitem(sys.modules, 'hermes_bootstrap', types.ModuleType('hermes_bootstrap'))
+    from hermes_cli import kanban_worker_client as wc
+    from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
+    env = {"HERMES_KANBAN_BOARD": "b", "HERMES_KANBAN_TASK": "t", "HERMES_KANBAN_RUN_ID": "1",
+           "HERMES_KANBAN_CLAIM_LOCK": "l", "HERMES_KANBAN_DB": "/x"}
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    for exc, rc in [(GatewayClientError("Gateway disconnected; turn outcome is unknown."), 69),
+                    (GatewayRPCError("refused"), 1), (GatewayClientError("Gateway protocol mismatch"), 1)]:
+        def boom(coro, exc=exc):
+            coro.close()
+            raise exc
+        monkeypatch.setattr(wc.asyncio, "run", boom)
+        assert wc._submit() == rc

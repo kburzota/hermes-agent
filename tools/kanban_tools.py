@@ -421,7 +421,7 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 _TASK_FIELDS = tuple(
     "id title body assignee status tenant priority workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
-    "provider_override completion_contract last_failure_error".split())
+    "provider_override fallback_override completion_contract last_failure_error".split())
 _TASK_SUMMARY_FIELDS = tuple(
     "id title assignee status priority tenant workspace_kind workspace_path project_id created_by "
     "created_at started_at completed_at current_run_id model_override provider_override".split())
@@ -866,11 +866,14 @@ def _handle_block(args: dict, **kw) -> str:
                 "so this was recorded as needs_input (sticky until a human unblocks) "
                 "instead of parking in todo where the dispatcher would respawn it.",
             )
-            extra["warning"] = (
-                "Block was rekinded to needs_input and flagged as a stranded dependency for "
-                "Doug. If a helper card exists, call kanban_link(parent=<card>, child=<self>) "
-                "and block again with kind='dependency' to fix it in this run."
-            )
+            if kb._WAIT_LINE_RE.search(args.get("reason") or ""):
+                extra["warning"] = "Structured WAIT: board-sweep unblocks this card once the PR is applied."
+            else:
+                extra["warning"] = (
+                    "Block was rekinded to needs_input and flagged as a stranded dependency for "
+                    "Doug. If a helper card exists, call kanban_link(parent=<card>, child=<self>) "
+                    "and block again with kind='dependency' to fix it in this run."
+                )
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
 
@@ -1168,6 +1171,7 @@ def _handle_create(args: dict, **kw) -> str:
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
+            fallback=_coerce_str_list(args.get("fallback"), "fallback", "provider:model entries") or None,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
             initial_status=str(args.get("initial_status") or "running"),

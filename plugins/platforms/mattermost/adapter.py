@@ -148,22 +148,32 @@ class MattermostAdapter(BasePlatformAdapter):
             kwargs["json"] = payload
         if method != "PUT":  # PUT relies on the session default timeout
             kwargs["timeout"] = aiohttp.ClientTimeout(total=30)
-        try:
-            async with getattr(self._session, method.lower())(url, **kwargs) as resp:
-                if is_post:
-                    self._last_post_status = resp.status
-                if resp.status >= 400:
-                    body = await resp.text()
+        for attempt in range(3):  # a 429 is retried twice, honoring Retry-After
+            try:
+                async with getattr(self._session, method.lower())(url, **kwargs) as resp:
                     if is_post:
-                        self._last_post_error = body or ""
-                    logger.error("MM API %s %s → %s: %s", method, path, resp.status, body[:200])
-                    return {}
-                return await resp.json()
-        except aiohttp.ClientError as exc:
-            if is_post:
-                self._last_post_error = str(exc)
-            logger.error("MM API %s %s network error: %s", method, path, exc)
-            return {}
+                        self._last_post_status = resp.status
+                    if resp.status == 429 and attempt < 2 and method in ("GET", "POST"):
+                        try:
+                            delay = min(float(resp.headers.get("Retry-After", 1)), 10.0)
+                        except (TypeError, ValueError):
+                            delay = 1.0
+                        logger.warning("MM API %s %s → 429, retry %d/2 in %.1fs", method, path, attempt + 1, delay)
+                    elif resp.status >= 400:
+                        body = await resp.text()
+                        if is_post:
+                            self._last_post_error = body or ""
+                        logger.error("MM API %s %s → %s: %s", method, path, resp.status, body[:200])
+                        return {}
+                    else:
+                        return await resp.json()
+            except aiohttp.ClientError as exc:
+                if is_post:
+                    self._last_post_error = str(exc)
+                logger.error("MM API %s %s network error: %s", method, path, exc)
+                return {}
+            await asyncio.sleep(delay)
+        return {}  # unreachable: the last attempt always returns above
 
     async def _api_get(self, path: str) -> dict[str, Any]:
         return await self._api("GET", path)
@@ -183,8 +193,16 @@ class MattermostAdapter(BasePlatformAdapter):
         self, chat_id: str, payload: dict[str, Any], metadata: _Metadata) -> dict[str, Any]:
         """Post once, optionally falling back flat for final notify content."""
         data = await self._api_post("posts", payload)
-        if (data or "root_id" not in payload or not (isinstance(metadata, dict) and metadata.get("notify"))
-                or not self._last_post_failure_is_broken_thread_root()):
+        if data or "root_id" not in payload or not self._last_post_failure_is_broken_thread_root():
+            return data
+        # A stale or reply-id root: re-resolve once and retry threaded before any flat fallback.
+        real_root = await self._resolve_root_id(payload["root_id"])
+        if real_root != payload["root_id"]:
+            payload = {**payload, "root_id": real_root}
+            data = await self._api_post("posts", payload)
+            if data or not self._last_post_failure_is_broken_thread_root():
+                return data
+        if not (isinstance(metadata, dict) and metadata.get("notify")):
             return data
         flat_payload = {k: v for k, v in payload.items() if k != "root_id"}
         body = str(flat_payload.get("message") or "")
@@ -193,19 +211,28 @@ class MattermostAdapter(BasePlatformAdapter):
         logger.warning("Mattermost: falling back to flat channel delivery for notify-worthy post in %s", chat_id)
         return await self._api_post("posts", flat_payload)
 
+    async def _thread_root(self, reply_to: Optional[str], metadata: _Metadata) -> Optional[str]:
+        """Thread root for a reply: inbound metadata thread_id is already the true root, else resolve reply_to."""
+        if self._reply_mode != "thread":
+            return None
+        meta = metadata if isinstance(metadata, dict) else {}
+        if meta.get("thread_id"):
+            return str(meta["thread_id"])
+        candidate = reply_to or meta.get("root_id")
+        return await self._resolve_root_id(str(candidate)) if candidate else None
+
     async def _post_message(self, chat_id: str, message: str, reply_to: Optional[str], metadata: _Metadata,
-                            file_ids: Optional[list[str]] = None) -> dict[str, Any]:
+                            file_ids: Optional[list[str]] = None, *, root_id: Optional[str] = None,
+                            root_resolved: bool = False) -> dict[str, Any]:
         """Build a mentions-disabled post payload (+ optional root_id) and post it."""
         base: dict[str, Any] = {"channel_id": chat_id, "message": message}
         if file_ids is not None:
             base["file_ids"] = file_ids
         payload = _with_mentions_disabled(base)
-        if self._reply_mode == "thread":
-            # root_id from reply_to, else metadata["thread_id"]/["root_id"], resolved to the true thread root.
-            candidate = reply_to or (
-                isinstance(metadata, dict) and (metadata.get("thread_id") or metadata.get("root_id")))
-            if candidate:
-                payload["root_id"] = await self._resolve_root_id(str(candidate))
+        if not root_resolved:
+            root_id = await self._thread_root(reply_to, metadata)
+        if root_id:
+            payload["root_id"] = root_id
         return await self._post_preserving_thread(chat_id, payload, metadata)
 
     async def _post_with_file(self, chat_id: str, file_id: str, caption: Optional[str], reply_to: Optional[str],
@@ -277,8 +304,10 @@ class MattermostAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
         result = SendResult(success=True)
+        root_id = await self._thread_root(reply_to, metadata)  # once per send, not per chunk
         for chunk in self.truncate_message(self.format_message(content), MAX_POST_LENGTH):
-            result = _post_result(await self._post_message(chat_id, chunk, reply_to, metadata), "Failed to create post")
+            result = _post_result(await self._post_message(
+                chat_id, chunk, reply_to, metadata, root_id=root_id, root_resolved=True), "Failed to create post")
             if not result.success:
                 break
         return result
@@ -846,6 +875,7 @@ _PLATFORM_HINT = (
 def register(ctx) -> None:
     """Plugin entry point — called by the Hermes plugin system."""
     from . import gateway_env  # env -> GatewayConfig bridge (gateway.config_env)
+    from .send_targets import SEND_ENTRY_KWARGS
     ctx.register_platform(
         name="mattermost", label="Mattermost", adapter_factory=MattermostAdapter,
         dashboard_description="Connect Hermes to Mattermost channels and direct messages.",
@@ -862,4 +892,5 @@ def register(ctx) -> None:
         display_tier="medium",
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
+        **SEND_ENTRY_KWARGS,  # send_message target syntax (channel:thread)
     )

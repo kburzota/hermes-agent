@@ -74,7 +74,10 @@ async def _submit_claim(client, params, board_db):
     print(f'Session: {sid}', file=sys.stderr)
     while receipt['status'] not in {'terminal', 'unknown'}:
         await asyncio.sleep(.2)
-        receipt = await client.rpc('prompt.receipt', session_id=sid, admission_id=receipt['admission_id'])
+        # Same budget as the admission answer: a gateway loop busy settling a lost managed worker
+        # answers late, and the 30 s default turned that into "Gateway connection failed" (exit 1).
+        receipt = await client.rpc('prompt.receipt', _timeout=admission_answer_budget(), session_id=sid,
+                                   admission_id=receipt['admission_id'])
     if receipt['status'] == 'unknown':
         raise GatewayClientError('Kanban execution unknown; retained by owner')
     from gateway.session_kanban import worker_result
@@ -112,7 +115,12 @@ def _submit():
         return asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
-        return 1
+        from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
+        from hermes_cli.kanban_db import KANBAN_OWNER_LOST_EXIT_CODE
+        # A hang-up is the transport's failure; a received refusal (GatewayRPCError) stays a failure.
+        lost = isinstance(exc, GatewayClientError) and not isinstance(exc, GatewayRPCError) \
+            and 'disconnected' in str(exc)
+        return KANBAN_OWNER_LOST_EXIT_CODE if lost else 1
 
 
 if __name__ == '__main__':

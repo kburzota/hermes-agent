@@ -69,6 +69,17 @@ def build_kanban_policy(connection, params, config):
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params_policy[name] = value
+    chain = kb.card_fallback_chain(board, task)
+    pol = kb.board_provider_policy(board)
+    if pol and pol.get('providers'):
+        mc = config.get('model') if isinstance(config.get('model'), dict) else {}
+        # Enforce on the effective provider (card pin, else profile primary): set-model can't walk a card off the board's list.
+        if (task.provider_override or mc.get('provider')) not in pol['providers']:
+            # A GPT-primary profile, or a card pinned to a disallowed provider, runs Claude here.
+            params_policy.update(provider=pol['providers'][0], model=(None if task.provider_override else task.model_override) or 'claude-sonnet-5-5')
+            config = {**config, 'model': {**mc, 'default': params_policy['model']}}  # keep model.default off the replaced GPT name
+    if chain is not None:  # the worker's frozen config is what aux and pre-agent fallback walk
+        config = {**config, 'fallback_providers': chain, 'fallback_model': None}
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
     if task.toolsets and not set(policy.toolsets) <= profile:
@@ -81,6 +92,8 @@ def build_kanban_policy(connection, params, config):
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+    if chain is not None:
+        context['fallback_chain'] = chain
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
