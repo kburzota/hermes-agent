@@ -71,11 +71,12 @@ def build_kanban_policy(connection, params, config):
             params_policy[name] = value
     chain = kb.card_fallback_chain(board, task)
     pol = kb.board_provider_policy(board)
-    if pol and pol.get('providers') and not task.provider_override:
+    if pol and pol.get('providers'):
         mc = config.get('model') if isinstance(config.get('model'), dict) else {}
-        if mc.get('provider') not in pol['providers']:
-            # A profile whose own primary isn't allowed (balancer GPT-primary) runs Claude here.
-            params_policy.update(provider=pol['providers'][0], model=task.model_override or 'claude-sonnet-5-5')
+        # Enforce on the effective provider (card pin, else profile primary): set-model can't walk a card off the board's list.
+        if (task.provider_override or mc.get('provider')) not in pol['providers']:
+            # A GPT-primary profile, or a card pinned to a disallowed provider, runs Claude here.
+            params_policy.update(provider=pol['providers'][0], model=(None if task.provider_override else task.model_override) or 'claude-sonnet-5-5')
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
     if task.toolsets and not set(policy.toolsets) <= profile:

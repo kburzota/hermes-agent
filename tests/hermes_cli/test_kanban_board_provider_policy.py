@@ -104,3 +104,12 @@ def test_open_board_keeps_profile_chain_and_accepts_override(env):
 def test_bad_spec_refused(env):
     with pytest.raises(ValueError, match="provider:model"):
         _card(env, "open", fallback=["nomodel"])
+
+
+def test_set_model_provider_escapes_policy(env):
+    t = _card(env, "client")
+    with closing(connect(board="client")) as conn:
+        kb.set_model_override(conn, t.id, "gpt-6.2-sol", "openai-codex")
+        t = kb.get_task(conn, t.id)
+    p = _policy(env, "client", t, PROFILE_CFG)
+    assert (p.provider, p.model) == ("claude-p", "claude-sonnet-5-5")
