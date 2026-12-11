@@ -373,3 +373,13 @@ def test_dead_launcher_with_an_unexpired_claim_is_reclaimed_after_the_grace(boar
     assert kb.release_stale_claims(board.conn) == 0  # the claim has not lapsed: only the crash sweep may act
     assert (len(kbd.detect_crashed_workers(board.conn)) == 1) is expect
     assert board.state("t_ghost")["status"] == ("ready" if expect else "running")
+
+
+def test_a_new_claim_does_not_inherit_the_previous_runs_heartbeat(board):
+    """Dec 11 maestro t_9388de3b run 370: run 369 beat once then hit the quota wall; run 370's launcher
+    died before binding, but the carried-over beat read as 'fresh' for an hour and held the claim."""
+    board.ready("t_next")
+    board.conn.execute("UPDATE tasks SET last_heartbeat_at=? WHERE id='t_next'", (NOW - 1900,))
+    board.conn.commit()
+    assert kb.claim_task(board.conn, "t_next") is not None
+    assert board.state("t_next")["last_heartbeat_at"] is None
