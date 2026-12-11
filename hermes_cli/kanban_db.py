@@ -2330,6 +2330,7 @@ def _claim_and_open_run(
            SET status        = 'running',
                claim_lock    = ?,
                claim_expires = ?,
+               last_heartbeat_at = NULL,  -- a prior run's beat must not vouch for this attempt
                started_at    = COALESCE(started_at, ?)
          WHERE id = ?
            AND status = '{source_status}'
