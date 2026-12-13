@@ -104,6 +104,22 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
         raise _GateAuthError(f"assignee profile {assignee!r} cannot be resolved") from None
 
 
+def _legacy_required_checks(branch_info: dict, branch: str) -> set[tuple[str, int | None]]:
+    # The ordinary branch read exposes legacy App pins without Administration access.
+    policy = branch_info["protection"]["required_status_checks"]
+    contexts, checks = policy["contexts"], policy["checks"]
+    if branch_info["name"] != branch or not isinstance(contexts, list) or not isinstance(checks, list):
+        raise ValueError("Incomplete legacy branch protection")
+    required = {(check["context"], check["app_id"]) for check in checks}
+    if {context for context, _ in required} != set(contexts) or any(
+        not isinstance(context, str) or not context or
+        (app_id is not None and (type(app_id) is not int or (app_id != -1 and app_id < 1)))
+        for context, app_id in required
+    ):
+        raise ValueError("Incomplete legacy required checks or App pins")
+    return required
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -121,7 +137,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
         repo, number = match[1], int(match[2])
         receipt["pr_url"] = url
         owner, name = repo.split("/")
-        query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName state\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
+        query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName state}}}}}}'
         repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
         if repository is None:
             # A private repo the login cannot read resolves to null, not an error.
@@ -131,10 +147,13 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["head_sha"] = sha
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
             raise ValueError("PR is closed or current head is unavailable")
-        protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
-        required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+        encoded_branch = quote(branch, safe="")
+        branch_info = _api(f"repos/{repo}/branches/{encoded_branch}", profile_home=profile_home)
+        required = _legacy_required_checks(branch_info, branch)
+        rules = _api(f"repos/{repo}/rules/branches/{encoded_branch}?per_page=100",
                      paginate=True, profile_home=profile_home)
+        if not isinstance(rules, list) or not rules or not all(isinstance(page, list) for page in rules):
+            raise ValueError("Incomplete effective rules response")
         for page in rules:
             for rule in page:
                 if rule["type"] == "required_status_checks":

@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import pytest
 
@@ -13,19 +14,27 @@ from hermes_cli.kanban_db_connect import connect
 
 @pytest.fixture
 def github(tmp_path, monkeypatch):
-    state = {"conclusion": "success", "head": "a" * 40, "reads": 0, "requests": []}
+    state: dict[str, Any] = {"conclusion": "success", "head": "a" * 40, "reads": 0, "requests": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             state["requests"].append(self.path)
             sha = state["head"]
+            value: dict | list
             if self.path == "/graphql":
                 value = {"data": {"repository": {"pullRequest": {
-                    "headRefOid": sha, "baseRefName": "main", "state": "OPEN",
-                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
-                        {"context": "required", "app": {"databaseId": 1}}]}}}}}}
+                    "headRefOid": sha, "baseRefName": "main", "state": "OPEN"}}}}
+                if "branchProtectionRule" in self.headers.get("X-Test-Query", ""):
+                    value["errors"] = [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]
+            elif self.path.endswith("/branches/main") and "/rules/" not in self.path:
+                legacy = state.get("legacy", {"contexts": ["required"], "checks": [
+                    {"context": "required", "app_id": 1}]})
+                protection: dict[str, Any] = {"enabled": True}
+                if legacy is not None:
+                    protection["required_status_checks"] = legacy
+                value = {"name": "main", "protected": True, "protection": protection}
             elif "/rules/branches/" in self.path:
-                value = [[]]
+                value = state.get("rules", [[]])
             elif "/check-runs" in self.path:
                 run = {"id": 42, "name": "required", "head_sha": sha,
                        "app": {"id": 1}, "status": "in_progress" if state["conclusion"] == "pending" else "completed", "conclusion": state["conclusion"],
@@ -62,7 +71,8 @@ def github(tmp_path, monkeypatch):
     gh = shim / "gh"
     gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
-                  "print(urllib.request.urlopen(u).read().decode())\n")
+                  "headers={'X-Test-Query':sys.argv[-1].replace(chr(10), ' ')} if sys.argv[2]=='graphql' else {}\n"
+                  "print(urllib.request.urlopen(urllib.request.Request(u,headers=headers)).read().decode())\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
@@ -73,6 +83,32 @@ def github(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("legacy,rule_context,expected", [
+    ({"contexts": ["required"], "checks": [{"context": "required", "app_id": 1}]}, None, "success"),
+    ({"contexts": ["required"], "checks": [{"context": "required", "app_id": 2}]}, None, "missing"),
+    ({"contexts": ["required"], "checks": [{"context": "required", "app_id": 1}]}, "another", "missing"),
+    ({"contexts": [], "checks": []}, "required", "success"),
+    ({"contexts": [], "checks": []}, None, "missing"),
+    ({"contexts": ["required"], "checks": []}, "required", "infra"),
+    ({"contexts": ["required"], "checks": [{"context": "required"}]}, "required", "infra"),
+    (None, "required", "infra"),
+])
+def test_pr_acceptance_requires_complete_policy_without_admin_access(github, legacy, rule_context, expected):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    github["legacy"] = legacy
+    if rule_context:
+        github["rules"] = [[{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": rule_context, "integration_id": 1}]}}]]
+    receipt = collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
+    assert receipt["classification"] == expected
+    assert receipt["head_sha"] == github["head"]
+    assert receipt["ok"] is (expected == "success")
+    if receipt["ok"]:
+        assert receipt["required"] == [{"context": "required", "app_id": 1}]
 
 
 @pytest.mark.platforms("linux")
