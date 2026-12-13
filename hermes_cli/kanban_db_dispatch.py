@@ -1711,7 +1711,8 @@ def _pr_info(url: str) -> Any:
 
 def _active_pr_reason(conn: sqlite3.Connection, task_id: str, pr_rows: list) -> Optional[str]:
     """``"active_pr"`` while a linked PR is open and the card owner's (authored by the
-    assignee, on its branch, or linked by it), or when gh can't say (fail closed).
+    assignee, on its branch, or linked by it without a branch namespace), or
+    when gh can't say (fail closed).
     Merged/closed PRs and other agents' PRs don't hold the card (agent-kit#87)."""
     task = conn.execute("SELECT assignee, branch_name FROM tasks WHERE id = ?", (task_id,)).fetchone()
     who = ((task["assignee"] if task else None) or "").lower()
@@ -1730,8 +1731,9 @@ def _active_pr_reason(conn: sqlite3.Connection, task_id: str, pr_rows: list) -> 
             continue
         head = str(info.get("headRefName") or "").lower()
         login = str((info.get("author") or {}).get("login") or "").lower()
+        # An assignee may cite another agent's PR for context, not as a publication.
         owned = task_id[2:].lower() in head or (branch and head == branch) or (
-            who and (login == who or head.startswith(who + "/") or who in authors))
+            who and (login == who or head.startswith(who + "/") or ("/" not in head and who in authors)))
         if owned:
             _active_pr_detail[task_id] = f"open PR owned by this card: {url}"
             return "active_pr"
