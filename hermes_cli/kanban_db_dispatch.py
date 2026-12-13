@@ -1577,6 +1577,11 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
+_STALE_ERR_OUTCOMES = frozenset({
+    "crashed", "completed", "blocked", "scheduled", "review_requested", "changes_requested",
+})
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -1643,7 +1648,9 @@ def check_respawn_guard(
     # benign commands such as ``claude auth status`` (#117097).
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+    # A run that ended cleanly (completed/blocked/scheduled/review) supersedes the
+    # stale failure text; dependency_wait/promote never clears it.
+    if err and latest_outcome not in _STALE_ERR_OUTCOMES and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
