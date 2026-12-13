@@ -551,6 +551,26 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         assert kbd.check_respawn_guard(conn, spawn_failed_id) == "blocker_auth"
 
 
+def test_respawn_guard_ignores_stale_rate_limit_text_after_blocked_run(kanban_home):
+    """Run blocked itself (dependency_wait), parent finished, card promoted:
+    old quota text must not trap it behind blocker_auth."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        kb.claim_task(conn, tid)
+        rid = kb.get_task(conn, tid).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome='blocked', status='blocked', ended_at=? WHERE id=?",
+            (5_000_000, rid),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, "
+            "claim_expires=NULL, worker_pid=NULL, last_failure_error=? WHERE id=?",
+            ("exited rate-limited (quota wall)", tid),
+        )
+        conn.commit()
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
 @pytest.mark.platforms("linux")  # restart_safe_gateway_child_argv is a no-op off Linux
 def test_infrastructure_spawn_refusal_never_charges_the_card(
     kanban_home, monkeypatch, all_assignees_spawnable,
