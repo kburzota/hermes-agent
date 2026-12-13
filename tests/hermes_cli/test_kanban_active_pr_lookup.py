@@ -68,9 +68,21 @@ def test_other_agents_open_pr_does_not_guard(kanban_home, gh):
         assert kbd.check_respawn_guard(conn, _card(conn, author="default")) is None
 
 
+def test_assignee_citing_foreign_pr_does_not_strand_dependency_resume(kanban_home, gh):
+    gh.pr = _pr(head="engineer/another-fix")
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="Coordinate with PO", assignee="po")
+        tid = kb.create_task(conn, title="Verify the joint decision", assignee="dev", parents=[parent])
+        kb.add_comment(conn, tid, author="dev", body=f"{URL} continues independently")
+        kb.complete_task(conn, parent, summary="Decision recorded")
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.status == "ready"
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
 @pytest.mark.parametrize("pr,author", [
     (_pr(head="dev/fix"), "default"),        # on the assignee's branch
-    (_pr(head="qa/cut-a296f6e"), "dev"),      # linked by the assignee itself
+    (_pr(head="cut-a296f6e"), "dev"),        # shared login and no branch namespace
     (_pr(head="fix", login="dev"), "default"),  # authored by the assignee
 ])
 def test_owners_open_pr_still_guards_with_detail(kanban_home, gh, all_assignees_spawnable, pr, author):
