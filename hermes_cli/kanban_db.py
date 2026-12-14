@@ -3429,7 +3429,9 @@ def block_task(
                 raise BlockerCleared(f"blocker cleared: {', '.join(named_done)} already done; keep working")
             if named_not_linked:
                 named_open = []
-            if named_open:
+            # A human hold (needs_input) links for visibility only; it must stay blocked
+            # so the named card closing never promotes it past its own gate (T #571).
+            if named_open and kind != "needs_input":
                 kind = "dependency"
         # ``dependency`` only waits on incomplete parents. A worker filing that
         # kind with none open would park in ``todo`` and ``recompute_ready``

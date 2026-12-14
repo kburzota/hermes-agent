@@ -37,18 +37,31 @@ def _last_block_payload(conn, tid):
     return [e for e in kb.list_events(conn, tid) if e.kind in kinds][-1].payload
 
 
-def test_needs_input_naming_open_card_becomes_dependency(kanban_home: Path) -> None:
+def test_needs_input_naming_open_card_stays_blocked(kanban_home: Path) -> None:
     with kbc.connect_closing() as conn:
         gordon = kb.create_task(conn, title="gordon", assignee="gordon")
         tid = _running(conn)
         reason = f"⚪ GORDON: commit the fix in {gordon} then wake me"
         assert kb.block_task(conn, tid, link_named=True, reason=reason, kind="needs_input")
         t = kb.get_task(conn, tid)
-        assert (t.status, t.block_kind) == ("todo", "dependency")
+        assert (t.status, t.block_kind) == ("blocked", "needs_input")
         assert kb.parent_ids(conn, tid) == [gordon]
         auto = [e for e in kb.list_events(conn, tid) if e.kind == "auto_linked"]
         assert auto and auto[-1].payload["parents"] == [gordon]
         assert _last_block_payload(conn, tid)["reason"] == reason
+        assert kb.complete_task(conn, gordon, result="ok")
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, tid).status == "blocked"  # only unblock releases it
+        assert kb.unblock_task(conn, tid)
+        assert kb.get_task(conn, tid).status == "ready"
+
+
+def test_explicit_dependency_naming_open_card_promotes(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        gordon = kb.create_task(conn, title="gordon", assignee="gordon")
+        tid = _running(conn)
+        assert kb.block_task(conn, tid, link_named=True, reason=f"wait for {gordon}", kind="dependency")
+        assert (kb.get_task(conn, tid).status, kb.get_task(conn, tid).block_kind) == ("todo", "dependency")
         assert kb.complete_task(conn, gordon, result="ok")
         assert kb.get_task(conn, tid).status == "ready"
 
@@ -139,7 +152,7 @@ def test_tool_links_open_card(kanban_home: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
     d = json.loads(kt._handle_block({"reason": f"waiting on {open_card}", "kind": "needs_input"}))
-    assert (d["ok"], d["block_kind"], d["auto_linked"]) == (True, "dependency", [open_card])
+    assert (d["ok"], d["block_kind"], d["auto_linked"]) == (True, "needs_input", [open_card])
 
 
 def test_cli_block_messages(kanban_home: Path) -> None:
