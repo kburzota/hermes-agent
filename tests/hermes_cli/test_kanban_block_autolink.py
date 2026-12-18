@@ -85,6 +85,21 @@ def test_wait_line_without_parent_is_not_stranded(kanban_home: Path) -> None:
         assert kb.get_task(conn, tid).status == "ready"
 
 
+def test_leading_hold_header_is_not_stranded(kanban_home: Path) -> None:
+    reason = "⚪ HOLD until PR 2345 is on Zite main\nwaiting on the T24 freeze"
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn, "waiter")
+        assert kb.block_task(conn, tid, reason=reason, kind="needs_input")
+        t = kb.get_task(conn, tid)
+        assert (t.status, t.block_kind) == ("blocked", "needs_input")
+        assert _last_blocked(conn, tid)["reason"].startswith("⚪ HOLD until PR 2345")
+        tid = _running_task(conn, "waiter2")
+        assert kb.block_task(conn, tid, reason=reason, kind="dependency")
+        ev = _last_blocked(conn, tid)
+        assert ev["reason"].startswith("⚪ HOLD until PR 2345")
+        assert ev["rekind_reason"] == "hold_header"
+
+
 def test_slot_wait_never_parks_or_rekinds(kanban_home: Path) -> None:
     reason = "HOLD\nWAIT: test slot"
     with kbc.connect_closing() as conn:

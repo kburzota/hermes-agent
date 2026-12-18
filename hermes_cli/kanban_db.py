@@ -3327,6 +3327,8 @@ STRANDED_DEPENDENCY_HEADER = "⚪ DOUG: stranded dependency block, link its pare
 _WAIT_LINE_RE = re.compile(r"^[ \t>*-]*WAIT:[ \t]*[\w.-]+/[\w.-]+#\d+[ \t]+applied\b", re.IGNORECASE | re.MULTILINE)
 # pr-chain YIELD writes this line; its wake cron resumes the card when a slot frees, so it is neither a loop nor stranded.
 _SLOT_WAIT_RE = re.compile(r"^[ \t>*-]*WAIT:[ \t]*test slot\b", re.IGNORECASE | re.MULTILINE)
+# A reason whose first line is a worker-written "⚪ HOLD ..." is a deliberate hold, not a stranded wait.
+_HOLD_HEADER_RE = re.compile(r"\A\s*⚪\s*HOLD\b")
 _CARD_ID_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
 # Kinds whose reason may name the card being waited on; capability/transient are left alone.
 _NAMED_CARD_KINDS = (None, "needs_input", "dependency")
@@ -3457,7 +3459,9 @@ def block_task(
                 kind = "needs_input"
                 rekind_reason = "no_open_parent"
                 if _WAIT_LINE_RE.search(reason or ""):
-                    rekind_reason = "structured_wait"  # board-sweep wakes it; not stranded, nobody to page
+                    rekind_reason = "structured_wait"
+                elif _HOLD_HEADER_RE.match(reason or ""):
+                    rekind_reason = "hold_header"  # board-sweep wakes it; not stranded, nobody to page
                 else:
                     # Stranded wait: Doug clears it (red/orange headers are reserved for Kyle's steps).
                     reason = f"{STRANDED_DEPENDENCY_HEADER}\n{reason or ''}".rstrip()
