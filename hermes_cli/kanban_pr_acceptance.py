@@ -120,6 +120,43 @@ def _legacy_required_checks(branch_info: dict, branch: str) -> set[tuple[str, in
     return required
 
 
+class _StatusAttributionError(RuntimeError):
+    """The PR was readable, but an App or bot lookup did not complete."""
+
+
+def _status_from_app(status: dict, app_id: int, runs: list[dict], profile_home: str | None) -> bool:
+    # GitHub assigns the status creator; resolve its canonical App and bot records, not just a login.
+    creator = status.get("creator")
+    if not isinstance(creator, dict) or creator.get("type") != "Bot":
+        return False
+    creator_id, url = creator.get("id"), creator.get("html_url")
+    if type(creator_id) is not int or creator_id < 1 or not isinstance(url, str):
+        return False
+    match = re.fullmatch(r"https://github\.com/apps/([a-z0-9][a-z0-9-]*)", url)
+    if not match:
+        return False
+    slug = match[1]
+    login = f"{slug}[bot]"
+    if creator.get("login") != login:
+        return False
+    # A current pinned run's slug can exclude a different App, but never prove attribution.
+    pinned_slugs = {run["app"].get("slug") for run in runs if run.get("head_sha") == status["sha"]}
+    if len(pinned_slugs) == 1:
+        pinned_slug = pinned_slugs.pop()
+        if isinstance(pinned_slug, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", pinned_slug) and pinned_slug != slug:
+            return False
+    try:
+        app = _api(f"apps/{slug}", profile_home=profile_home)
+        if (not isinstance(app, dict) or type(app_id) is not int or type(app.get("id")) is not int
+                or app["id"] != app_id or app.get("slug") != slug or app.get("html_url") != url):
+            return False
+        bot = _api(f"users/{quote(login, safe='')}", profile_home=profile_home)
+    except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError):
+        raise _StatusAttributionError from None
+    return (isinstance(bot, dict) and type(bot.get("id")) is int and bot["id"] == creator_id
+            and bot.get("type") == "Bot" and bot.get("login") == login and bot.get("html_url") == url)
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -172,11 +209,12 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                                        paginate=True, profile_home=profile_home) for s in page]
         outcomes = []
         for context, app_id in sorted(required, key=str):
-            matching = [r for r in runs if r["name"] == context and
+            selected = [r for r in runs if r["name"] == context and
                         (app_id in (None, -1) or r["app"]["id"] == app_id)]
-            # A legacy status can satisfy an unpinned context, but never a check pinned to an app.
-            legacy = [s for s in statuses if s["context"] == context] if app_id in (None, -1) else []
-            selected = matching + ([max(legacy, key=lambda s: s["id"])] if legacy else [])
+            legacy = max((s for s in statuses if s["context"] == context), key=lambda s: s["id"], default=None)
+            # Don't fall back to an older success when the latest status is unverified or unsuccessful.
+            if legacy is not None and (app_id in (None, -1) or _status_from_app(legacy, app_id, selected, profile_home)):
+                selected.append(legacy)
             if not selected:
                 outcomes.append("missing")
                 receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
@@ -196,6 +234,10 @@ def collect_acceptance(contract: str, published_pr: str | None,
             return receipt
         receipt["classification"] = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
         receipt["ok"] = receipt["classification"] == "success"
+        return receipt
+    except _StatusAttributionError:
+        receipt.update(classification="infra", detail="Could not verify legacy commit status attribution; "
+                       "check GitHub App and bot lookup availability and retry completion.")
         return receipt
     except _GateAuthError as exc:
         login = f"assignee profile {assignee!r}'s gh login" if assignee else "the ambient gh login"

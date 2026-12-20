@@ -21,6 +21,9 @@ def github(tmp_path, monkeypatch):
             state["requests"].append(self.path)
             sha = state["head"]
             value: dict | list
+            if self.path == state.get("unavailable_attribution"):
+                self.send_error(403)
+                return
             if self.path == "/graphql":
                 value = {"data": {"repository": {"pullRequest": {
                     "headRefOid": sha, "baseRefName": "main", "state": "OPEN"}}}}
@@ -37,7 +40,7 @@ def github(tmp_path, monkeypatch):
                 value = state.get("rules", [[]])
             elif "/check-runs" in self.path:
                 run = {"id": 42, "name": "required", "head_sha": sha,
-                       "app": {"id": 1}, "status": "in_progress" if state["conclusion"] == "pending" else "completed", "conclusion": state["conclusion"],
+                       "app": {"id": 1, "slug": "builder"}, "status": "in_progress" if state["conclusion"] == "pending" else "completed", "conclusion": state["conclusion"],
                        "html_url": "https://github.com/acme/repo/actions/runs/42"}
                 if state.get("stale"):
                     run["head_sha"] = "b" * 40
@@ -50,7 +53,13 @@ def github(tmp_path, monkeypatch):
                 if state.get("head_change"):
                     state["head"] = "b" * 40
             elif "/statuses" in self.path:
-                value = [[]]
+                value = state.get("statuses", {}).get(self.path.split("/commits/")[1].split("/")[0], [[]])
+            elif self.path == "/apps/builder":
+                value = {"id": state.get("app_id", 1), "slug": "builder",
+                         "html_url": "https://github.com/apps/builder"}
+            elif self.path == "/users/builder%5Bbot%5D":
+                value = {"id": state.get("bot_id", 954), "type": "Bot", "login": "builder[bot]",
+                         "html_url": "https://github.com/apps/builder"}
             elif "/pulls/" in self.path:
                 value = {"head": {"sha": sha}, "base": {"ref": "main"}, "state": "open"}
             else:
@@ -72,7 +81,10 @@ def github(tmp_path, monkeypatch):
     gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
                   "headers={'X-Test-Query':sys.argv[-1].replace(chr(10), ' ')} if sys.argv[2]=='graphql' else {}\n"
-                  "print(urllib.request.urlopen(urllib.request.Request(u,headers=headers)).read().decode())\n")
+                  "try:\n"
+                  "    print(urllib.request.urlopen(urllib.request.Request(u,headers=headers)).read().decode())\n"
+                  "except urllib.error.HTTPError as exc:\n"
+                  "    sys.exit(f'gh: {exc.reason} (HTTP {exc.code})')\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
@@ -109,6 +121,70 @@ def test_pr_acceptance_requires_complete_policy_without_admin_access(github, leg
     assert receipt["ok"] is (expected == "success")
     if receipt["ok"]:
         assert receipt["required"] == [{"context": "required", "app_id": 1}]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("case,expected", [
+    ("correct app", "success"),
+    ("wrong app", "missing"),
+    ("wrong bot id", "missing"),
+    ("missing creator", "missing"),
+    ("non-bot creator", "missing"),
+    ("non-canonical bot URL", "missing"),
+    ("failure after success", "failure"),
+    ("pending", "pending"),
+    ("prior head", "missing"),
+    ("head changed during collection", "stale"),
+    ("check run with unattributed status", "success"),
+    ("check run with unrelated status", "success"),
+    ("check run with same-app failure", "failure"),
+    ("check run with unavailable app", "infra"),
+    ("check run with unavailable bot", "infra"),
+])
+def test_app_pinned_legacy_status_requires_exact_head_and_verified_source(github, case, expected):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    creator = {"id": 954, "type": "Bot", "login": "builder[bot]",
+               "html_url": "https://github.com/apps/builder"}
+    status = {"id": 99, "context": "required", "state": "success", "creator": creator}
+    github["missing"] = not case.startswith("check run with ")
+    status_head = "c" * 40 if case == "prior head" else github["head"]
+    github["statuses"] = {status_head: [[status]]}
+    if case == "wrong app":
+        github["app_id"] = 2
+    elif case == "wrong bot id":
+        github["bot_id"] = 955
+    elif case in {"missing creator", "check run with unattributed status"}:
+        status.pop("creator")
+    elif case == "non-bot creator":
+        creator["type"] = "User"
+    elif case == "non-canonical bot URL":
+        creator["html_url"] = "https://example.invalid/apps/builder"
+    elif case in {"failure after success", "check run with same-app failure"}:
+        github["statuses"][status_head].insert(0, [{**status, "id": 100, "state": "failure"}])
+    elif case == "check run with unrelated status":
+        creator.update(id=955, login="retired-builder[bot]", html_url="https://github.com/apps/retired-builder")
+    elif case == "check run with unavailable app":
+        github["unavailable_attribution"] = "/apps/builder"
+    elif case == "check run with unavailable bot":
+        github["unavailable_attribution"] = "/users/builder%5Bbot%5D"
+    elif case == "pending":
+        status["state"] = "pending"
+    elif case == "head changed during collection":
+        github["head_change"] = True
+
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["classification"] == expected
+    assert receipt["ok"] is (expected == "success")
+    if expected == "success":
+        assert [(check["id"], check["head_sha"]) for check in receipt["checks"]] == [
+            (99 if github["missing"] else 42, "a" * 40)]
+    elif expected == "failure":
+        assert [check["id"] for check in receipt["checks"]] == ([100] if github["missing"] else [42, 100])
+    if case == "check run with unrelated status":
+        assert "/apps/retired-builder" not in github["requests"]
+    if expected == "infra":
+        assert "could not verify legacy commit status attribution" in receipt["detail"].lower()
 
 
 @pytest.mark.platforms("linux")
