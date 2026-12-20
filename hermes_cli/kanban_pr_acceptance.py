@@ -120,6 +120,30 @@ def _legacy_required_checks(branch_info: dict, branch: str) -> set[tuple[str, in
     return required
 
 
+def _status_from_app(status: dict, app_id: int, profile_home: str | None) -> bool:
+    # GitHub assigns the status creator; resolve its canonical App and bot records, not just a login.
+    creator = status.get("creator")
+    if not isinstance(creator, dict) or creator.get("type") != "Bot":
+        return False
+    creator_id, url = creator.get("id"), creator.get("html_url")
+    if type(creator_id) is not int or creator_id < 1 or not isinstance(url, str):
+        return False
+    match = re.fullmatch(r"https://github\.com/apps/([a-z0-9][a-z0-9-]*)", url)
+    if not match:
+        return False
+    slug = match[1]
+    login = f"{slug}[bot]"
+    if creator.get("login") != login:
+        return False
+    app = _api(f"apps/{slug}", profile_home=profile_home)
+    if (not isinstance(app, dict) or type(app_id) is not int or type(app.get("id")) is not int
+            or app["id"] != app_id or app.get("slug") != slug or app.get("html_url") != url):
+        return False
+    bot = _api(f"users/{quote(login, safe='')}", profile_home=profile_home)
+    return (isinstance(bot, dict) and type(bot.get("id")) is int and bot["id"] == creator_id
+            and bot.get("type") == "Bot" and bot.get("login") == login and bot.get("html_url") == url)
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -172,11 +196,12 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                                        paginate=True, profile_home=profile_home) for s in page]
         outcomes = []
         for context, app_id in sorted(required, key=str):
-            matching = [r for r in runs if r["name"] == context and
+            selected = [r for r in runs if r["name"] == context and
                         (app_id in (None, -1) or r["app"]["id"] == app_id)]
-            # A legacy status can satisfy an unpinned context, but never a check pinned to an app.
-            legacy = [s for s in statuses if s["context"] == context] if app_id in (None, -1) else []
-            selected = matching + ([max(legacy, key=lambda s: s["id"])] if legacy else [])
+            legacy = max((s for s in statuses if s["context"] == context), key=lambda s: s["id"], default=None)
+            # Don't fall back to an older success when the latest status is unverified or unsuccessful.
+            if legacy is not None and (app_id in (None, -1) or _status_from_app(legacy, app_id, profile_home)):
+                selected.append(legacy)
             if not selected:
                 outcomes.append("missing")
                 receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})

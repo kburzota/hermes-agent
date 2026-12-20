@@ -50,7 +50,13 @@ def github(tmp_path, monkeypatch):
                 if state.get("head_change"):
                     state["head"] = "b" * 40
             elif "/statuses" in self.path:
-                value = [[]]
+                value = state.get("statuses", {}).get(self.path.split("/commits/")[1].split("/")[0], [[]])
+            elif self.path == "/apps/builder":
+                value = {"id": state.get("app_id", 1), "slug": "builder",
+                         "html_url": "https://github.com/apps/builder"}
+            elif self.path == "/users/builder%5Bbot%5D":
+                value = {"id": state.get("bot_id", 954), "type": "Bot", "login": "builder[bot]",
+                         "html_url": "https://github.com/apps/builder"}
             elif "/pulls/" in self.path:
                 value = {"head": {"sha": sha}, "base": {"ref": "main"}, "state": "open"}
             else:
@@ -109,6 +115,56 @@ def test_pr_acceptance_requires_complete_policy_without_admin_access(github, leg
     assert receipt["ok"] is (expected == "success")
     if receipt["ok"]:
         assert receipt["required"] == [{"context": "required", "app_id": 1}]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("case,expected", [
+    ("correct app", "success"),
+    ("wrong app", "missing"),
+    ("wrong bot id", "missing"),
+    ("missing creator", "missing"),
+    ("non-bot creator", "missing"),
+    ("non-canonical bot URL", "missing"),
+    ("failure after success", "failure"),
+    ("pending", "pending"),
+    ("prior head", "missing"),
+    ("head changed during collection", "stale"),
+    ("check run with unattributed status", "success"),
+])
+def test_app_pinned_legacy_status_requires_exact_head_and_verified_source(github, case, expected):
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    creator = {"id": 954, "type": "Bot", "login": "builder[bot]",
+               "html_url": "https://github.com/apps/builder"}
+    status = {"id": 99, "context": "required", "state": "success", "creator": creator}
+    github["missing"] = case != "check run with unattributed status"
+    status_head = "c" * 40 if case == "prior head" else github["head"]
+    github["statuses"] = {status_head: [[status]]}
+    if case == "wrong app":
+        github["app_id"] = 2
+    elif case == "wrong bot id":
+        github["bot_id"] = 955
+    elif case in {"missing creator", "check run with unattributed status"}:
+        status.pop("creator")
+    elif case == "non-bot creator":
+        creator["type"] = "User"
+    elif case == "non-canonical bot URL":
+        creator["html_url"] = "https://example.invalid/apps/builder"
+    elif case == "failure after success":
+        github["statuses"][status_head].insert(0, [{**status, "id": 100, "state": "failure"}])
+    elif case == "pending":
+        status["state"] = "pending"
+    elif case == "head changed during collection":
+        github["head_change"] = True
+
+    receipt = collect_acceptance("https://github.com/acme/repo/pull/7", None)
+    assert receipt["classification"] == expected
+    assert receipt["ok"] is (expected == "success")
+    if expected == "success":
+        assert [(check["id"], check["head_sha"]) for check in receipt["checks"]] == [
+            (99 if github["missing"] else 42, "a" * 40)]
+    elif expected == "failure":
+        assert receipt["checks"][0]["id"] == 100
 
 
 @pytest.mark.platforms("linux")
