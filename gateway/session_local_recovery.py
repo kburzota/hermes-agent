@@ -378,23 +378,46 @@ def local_receipt_ids(authority):
             'SELECT key FROM state_meta WHERE key LIKE ?', (POLICY_PREFIX + '%',))]
 
 
+def _recover_one(authority, sid, schedule):
+    try:
+        ref = restore_local_session(authority, sid)
+        pending = list_session_admissions(authority.db, session_id=sid)
+        if schedule and pending and not any(row['status'] == 'unknown' for row in pending):
+            authority._schedule(ref)
+    except (_ReceiptRefused, _CatchUpPending):
+        pass  # logged: the check that refused it, or the catch-up handed to a worker
+    except RuntimeStoreError as exc:
+        logging.getLogger(__name__).warning('Local session %s paused: %s', sid, exc.reason)
+
+
+def _rearm_closes(authority):
+    # A last-viewer close the previous owner stopped before completing (#134889 LC-6b).
+    from gateway.session_viewer_close import rearm_persisted_closes, settle_viewer_close
+    from gateway.session_runtime_workers import track_mutation
+    for sid in rearm_persisted_closes(authority):
+        authority._schedule(SessionRef(authority.profile_id, sid))
+        if any(row['status'] == 'unknown' for row in list_session_admissions(authority.db, session_id=sid)):
+            # A hard-killed owner's turn: the drain pauses on it, so the close resolves it.
+            track_mutation(authority, settle_viewer_close(authority, sid))
+
+
 def recover_local_sessions(authority, *, schedule=False):
     for sid in local_receipt_ids(authority):
-        try:
-            ref = restore_local_session(authority, sid)
-            pending = list_session_admissions(authority.db, session_id=sid)
-            if schedule and pending and not any(row['status'] == 'unknown' for row in pending):
-                authority._schedule(ref)
-        except (_ReceiptRefused, _CatchUpPending):
-            continue  # logged: the check that refused it, or the catch-up handed to a worker
-        except RuntimeStoreError as exc:
-            logging.getLogger(__name__).warning('Local session %s paused: %s', sid, exc.reason)
+        _recover_one(authority, sid, schedule)
     if schedule:
-        # A last-viewer close the previous owner stopped before completing (#134889 LC-6b).
-        from gateway.session_viewer_close import rearm_persisted_closes, settle_viewer_close
-        from gateway.session_runtime_workers import track_mutation
-        for sid in rearm_persisted_closes(authority):
-            authority._schedule(SessionRef(authority.profile_id, sid))
-            if any(row['status'] == 'unknown' for row in list_session_admissions(authority.db, session_id=sid)):
-                # A hard-killed owner's turn: the drain pauses on it, so the close resolves it.
-                track_mutation(authority, settle_viewer_close(authority, sid))
+        _rearm_closes(authority)
+
+
+async def recover_local_sessions_yielding(authority, *, schedule=False):
+    """``recover_local_sessions`` that returns to the event loop between receipts.
+
+    Startup walks every receipt on the owner loop (``_schedule`` needs it). Cron-owner receipts
+    pile up (~20k, ~29 KB each, Dec 26 2026), so the sync walk outlasted the liveness watchdog
+    and the gateway was killed (exit 75) in a loop. One receipt per loop turn keeps probes answered.
+    """
+    import asyncio
+    for sid in local_receipt_ids(authority):
+        _recover_one(authority, sid, schedule)
+        await asyncio.sleep(0)
+    if schedule:
+        _rearm_closes(authority)

@@ -29,6 +29,10 @@ class _Registry:
         self.removed.append(Path(home).resolve())
 
 
+async def _no_recover(authority, schedule):
+    return None
+
+
 @pytest.mark.asyncio
 async def test_failed_hot_serve_retires_session_and_bot_recovery_tasks(monkeypatch, tmp_path):
     home = tmp_path.resolve()
@@ -83,7 +87,7 @@ async def test_failed_hot_serve_retires_session_and_bot_recovery_tasks(monkeypat
     async def build(*args, **kwargs):
         return authority
 
-    def recover_local(_authority, schedule):
+    async def recover_local(_authority, schedule):
         assert schedule is True
 
         async def background():
@@ -111,7 +115,7 @@ async def test_failed_hot_serve_retires_session_and_bot_recovery_tasks(monkeypat
     unbound = []
     monkeypatch.setattr(run_runtime, "_build_profile_authority", build)
     monkeypatch.setattr(
-        "gateway.session_local_recovery.recover_local_sessions", recover_local)
+        "gateway.session_local_recovery.recover_local_sessions_yielding", recover_local)
     monkeypatch.setattr(
         "gateway.platforms.webhook_ingress.recover_webhook_finalizations",
         recover_webhook,
@@ -216,7 +220,7 @@ async def test_failed_hot_serve_with_a_live_writer_parks_without_aborting_or_re_
     monkeypatch.setattr(run_runtime, "TURN_SETTLE_SECONDS", 0.05)
     monkeypatch.setattr(run_runtime, "_record_parked_profiles", lambda value: parked.update(value))
     monkeypatch.setattr("gateway.session_bot.recover_bot_deliveries", recover_bot)
-    monkeypatch.setattr("gateway.session_local_recovery.recover_local_sessions", lambda a, schedule: None)
+    monkeypatch.setattr("gateway.session_local_recovery.recover_local_sessions_yielding", _no_recover)
     monkeypatch.setattr("gateway.platforms.webhook_ingress.recover_webhook_finalizations", no_webhooks)
     monkeypatch.setattr("gateway.session_cron.unbind_owner", lambda authority: None)
     monkeypatch.setattr("hermes_cli.profiles.profiles_to_serve", lambda **kw: list(homes.items()))
