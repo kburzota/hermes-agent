@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -808,6 +809,21 @@ def _handle_complete(args: dict, **kw) -> str:
                        for a in kb.list_attachments(conn, tid)])
 
 
+# A block reason must say what clears it, machine-readably, so board-sweep can
+# unblock the card (agent-kit#180). dependency/transient are exempt.
+_BLOCKED_BY_TOKEN = r"(?:[\w.-]+/[\w.-]+#\d+|[A-Z]{1,4}-[A-Z]\d+|t_[0-9a-f]{8})"
+_BLOCKED_BY_RE = re.compile(
+    rf"^[ \t>*-]*blocked-by:[ \t]*(?:{_BLOCKED_BY_TOKEN}(?:[ \t]*,[ \t]*{_BLOCKED_BY_TOKEN})*"
+    rf"|none:[ \t]*\S.*)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+_BLOCKED_BY_EXEMPT_KINDS = frozenset({"dependency", "transient"})
+_BLOCKED_BY_HELP = (
+    "kanban_block needs a `blocked-by:` line in reason saying what clears the block, e.g. "
+    "`blocked-by: owner/repo#123` (comma-separate several), `blocked-by: F-N27` (kyle-step code), "
+    "`blocked-by: t_1a2b3c4d` (card id), or `blocked-by: none: <why nothing machine-readable>`. "
+    "kind='dependency' and kind='transient' are exempt."
+)
+
+
 @_kanban_handler("kanban_block")
 def _handle_block(args: dict, **kw) -> str:
     """Transition the task to blocked with a reason a human will read."""
@@ -834,6 +850,7 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
+        _check(kind in _BLOCKED_BY_EXEMPT_KINDS or _BLOCKED_BY_RE.search(reason), _BLOCKED_BY_HELP)
         try:
             ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid),
                                link_named=True)

@@ -420,7 +420,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
 
 def test_block_happy_path(worker_env):
     from tools import kanban_tools as kt
-    out = kt._handle_block({"reason": "need clarification"})
+    out = kt._handle_block({"reason": "need clarification\nblocked-by: none: test"})
     d = json.loads(out)
     assert d["ok"] is True
     from hermes_cli import kanban_db as kb
@@ -1484,3 +1484,46 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+def test_block_requires_blocked_by_line(worker_env):
+    """agent-kit#180: needs_input/capability/unset kinds must say what clears the block."""
+    from tools import kanban_tools as kt
+    for kind in (None, "needs_input", "capability"):
+        args = {"reason": "stuck"} | ({"kind": kind} if kind else {})
+        d = json.loads(kt._handle_block(args))
+        assert "blocked-by:" in d["error"] and "owner/repo#123" in d["error"], d
+    d = json.loads(kt._handle_block({"reason": "blocked-by: nonsense words"}))
+    assert "blocked-by:" in d["error"]
+    d = json.loads(kt._handle_block({"reason": "blocked-by: none:"}))
+    assert "blocked-by:" in d["error"]
+
+
+@pytest.mark.parametrize("line", [
+    "blocked-by: kburzota/agent-kit#180",
+    "blocked-by: kburzota/agent-kit#180, kburzota/pr-chain#661",
+    "blocked-by: F-N27",
+    "blocked-by: t_6215475f",
+    "blocked-by: none: waiting on Kyle's verbal ok",
+])
+def test_block_accepts_blocked_by_forms(worker_env, line):
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_block({"reason": f"need a thing\n{line}", "kind": "needs_input"}))
+    assert d["ok"] is True and d["status"] == "blocked", d
+
+
+@pytest.mark.parametrize("kind", ["transient", "dependency"])
+def test_block_blocked_by_exempt_kinds(worker_env, kind):
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_block({"reason": "flaky or waiting", "kind": kind}))
+    assert d["ok"] is True, d
+
+
+def test_block_goal_mode_error_wins_over_blocked_by(monkeypatch, tmp_path):
+    """Goal-mode kind rules are unchanged: they fire before the blocked-by check."""
+    from tools import kanban_tools as kt
+    _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    d = json.loads(kt._handle_block({"reason": "x", "kind": "capability"}))
+    assert "goal_mode" in d["error"]
+    d = json.loads(kt._handle_block({"reason": "x", "kind": "needs_input"}))
+    assert "blocked-by:" in d["error"]
