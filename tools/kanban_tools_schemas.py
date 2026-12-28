@@ -190,7 +190,11 @@ KANBAN_BLOCK_SCHEMA = _schema(
                 "human has the board and can ask follow-ups via comments. "
                 "Waiting on another card? Put its id (t_xxxxxxxx) here: an open "
                 "card on this board is linked as a parent and you resume when it "
-                "finishes; a card that is already done means don't block."
+                "finishes; a card that is already done means don't block. "
+                "Unless kind is 'dependency' or 'transient', reason must "
+                "include a line `blocked-by: <what clears it>`: owner/repo#N "
+                "(comma-separated for several), a kyle-step code (F-N27), a "
+                "card id (t_xxxxxxxx), or `none: <why>`."
         )),
         "kind": {
             "type": "string",

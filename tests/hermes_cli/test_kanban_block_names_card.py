@@ -82,7 +82,7 @@ def test_named_card_already_done_does_not_block(kanban_home: Path) -> None:
         assert kb.complete_task(conn, done, result="ok")
         tid = _running(conn)
         with pytest.raises(kb.BlockerCleared) as exc:
-            kb.block_task(conn, tid, link_named=True, reason=f"waiting on {done}", kind="needs_input")
+            kb.block_task(conn, tid, link_named=True, reason=f"waiting on {done}\nblocked-by: none: test", kind="needs_input")
         assert done in str(exc.value)
         assert kb.get_task(conn, tid).status == "running"
         assert not kb.parent_ids(conn, tid)
@@ -134,10 +134,10 @@ def test_tool_reports_link_cleared_and_unlinked(kanban_home: Path, monkeypatch: 
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
 
-    d = json.loads(kt._handle_block({"reason": f"waiting on {done}", "kind": "needs_input"}))
+    d = json.loads(kt._handle_block({"reason": f"waiting on {done}\nblocked-by: none: test", "kind": "needs_input"}))
     assert d["ok"] is True and d["blocked"] is False and done in d["note"]
 
-    d = json.loads(kt._handle_block({"reason": f"waiting on {open_card} and t_00000000", "kind": "needs_input"}))
+    d = json.loads(kt._handle_block({"reason": f"waiting on {open_card} and t_00000000\nblocked-by: none: test", "kind": "needs_input"}))
     assert (d["status"], d["block_kind"]) == ("blocked", "needs_input")
     assert d["named_cards_not_linked"] == {"t_00000000": "not on this board"}
 
@@ -151,7 +151,7 @@ def test_tool_links_open_card(kanban_home: Path, monkeypatch: pytest.MonkeyPatch
         run_id = kb._current_run_id(conn, tid)
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
-    d = json.loads(kt._handle_block({"reason": f"waiting on {open_card}", "kind": "needs_input"}))
+    d = json.loads(kt._handle_block({"reason": f"waiting on {open_card}\nblocked-by: {open_card}", "kind": "needs_input"}))
     assert (d["ok"], d["block_kind"], d["auto_linked"]) == (True, "needs_input", [open_card])
 
 
