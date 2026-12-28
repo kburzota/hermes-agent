@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import time
 import uuid
 
 
@@ -52,9 +53,13 @@ def _lift_pause(job_id, pause):
             pass
 
 
+# Total wait for a starting gateway before the fire is booked failed (the total bound keeps a down gateway loud).
+GATEWAY_START_RETRY_S = 120.0
+
+
 def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
     from gateway.session_cron import owner_for_home, operation
-    from hermes_cli.gateway_client import connect_gateway
+    from hermes_cli.gateway_client import GatewayUnavailableError, connect_gateway
     from hermes_constants import get_hermes_home
     from utils import atomic_json_write
 
@@ -125,8 +130,19 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        # A gateway that is still booting (or draining) refuses before anything is submitted, so
+        # waiting is safe; a restart took ~1-2 min on Dec 26 and failed every cron fire in it.
+        deadline, delay = time.monotonic() + GATEWAY_START_RETRY_S, 2.0
+        while True:
+            try:
+                async with connect_gateway() as client:
+                    return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            except GatewayUnavailableError as exc:
+                if (attempted or exc.state not in {'starting', 'draining'}
+                        or time.monotonic() + delay > deadline):
+                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 15.0)
 
     try:
         if owner is not None:
