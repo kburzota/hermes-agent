@@ -1582,6 +1582,40 @@ _STALE_ERR_OUTCOMES = frozenset({
 })
 
 
+_QUOTA_WALL_COOLDOWN_CAP_SECONDS = 1800
+
+
+def _quota_wall_cooldown(conn: sqlite3.Connection, assignee: Optional[str], now: int) -> bool:
+    """True while ``assignee``'s account is inside a quota-wall cooldown on this board.
+
+    The account's latest runs are all ``rate_limited`` (an ``owner_lost`` requeue is not a
+    wall): hold its other cards until the window (base cooldown doubling per consecutive
+    wall exit, capped at 30 min) lapses, then let one probe spawn through; while that probe
+    is still running, hold the rest. A completed or crashed run ends the wall.
+    shortcut: per board DB, so an account that hits the wall on two boards probes once per
+    board; upgrade to a shared state file if that churn shows up.
+    """
+    base = _kb._resolve_rate_limit_cooldown_seconds()
+    if base <= 0 or not assignee:
+        return False
+    streak, in_flight, last_end = 0, False, None
+    for run in conn.execute(
+        "SELECT outcome, ended_at, metadata FROM task_runs WHERE profile = ? "
+        "ORDER BY id DESC LIMIT 12", (assignee,),
+    ):
+        if run["ended_at"] is None:
+            in_flight = in_flight or streak == 0
+            continue
+        if run["outcome"] != "rate_limited" or _kb._json_dict(run["metadata"]).get("exit_kind") == "owner_lost":
+            break
+        streak += 1
+        last_end = last_end or _kb._to_epoch(run["ended_at"])
+    if not streak or last_end is None:
+        return False
+    window = min(base * 2 ** (streak - 1), _QUOTA_WALL_COOLDOWN_CAP_SECONDS)
+    return in_flight or (now - last_end) < window
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -1604,13 +1638,14 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, assignee FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
         return None
 
     now = int(time.time())
+    wall = _quota_wall_cooldown(conn, row["assignee"], now)
 
     # 1. Rate-limit cooldown — see docstring for why this precedes blocker_auth.
     #    LATEST run only: a newer crash/completion supersedes the rate-limit run.
@@ -1637,10 +1672,15 @@ def check_respawn_guard(
         ended_at = _kb._to_epoch(latest_run["ended_at"])
         if ended_at is not None and (now - ended_at) < rl_cooldown:
             return "rate_limit_cooldown"
+        if wall:
+            return "quota_wall_cooldown"
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
         # stamped rate-limit text; this path intentionally retries forever
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
+
+    if wall:
+        return "quota_wall_cooldown"
 
     # 2. Quota / auth blocker: retrying immediately will not help.  A plain
     # crash is different: its persisted error includes the worker's last
