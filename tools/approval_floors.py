@@ -34,11 +34,16 @@ def _match_user_deny_rule(command: str) -> str | None:
     globs = [p.strip() for p in deny_patterns if isinstance(p, str) and p.strip()]
     if not globs:
         return None
-    for command_variant in _deny_command_variants(command):
-        candidate = command_variant.lower().strip()
-        for pattern in globs:
-            if fnmatch.fnmatchcase(candidate, pattern.lower()):
-                return pattern
+    # A glob without a shell operator is matched per command segment: a bare `*` must not span
+    # `&&`/`;`/`|` into an unrelated command. Globs that name an operator (`*curl*|*sh*`) are
+    # deliberately cross-segment and still see the whole line.
+    for whole_line in (False, True):
+        for command_variant in _deny_command_variants(command, whole_line=whole_line):
+            candidate = command_variant.lower().strip()
+            for pattern in globs:
+                if (whole_line == any(c in pattern for c in "|&;")
+                        and fnmatch.fnmatchcase(candidate, pattern.lower())):
+                    return pattern
     return None
 
 

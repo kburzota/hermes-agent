@@ -253,3 +253,29 @@ class TestDenyOrdering:
         deny_config(["git push --force*"])
         result = mod.check_dangerous_command("ls -la", "local")
         assert result["approved"] is True
+
+
+class TestDenyRulesMatchPerSegment:
+    """Globs must not span `&&`/`;`/`|` into unrelated commands (Dec 28 2026 stalls)."""
+    GLOBS = ["*git push* main[!a-z0-9_./-]* -f*", "*git push*--force* main", "*git push* main -f", "rm *kanban.db*"]
+
+    @pytest.mark.parametrize("cmd", [
+        "git push origin feat/x && gh issue comment 263 -F body.md main -f",
+        "git push -u origin feat/y && gh pr create --body-file b.md --base main --force-note",
+        "perl -e 'alarm 90; exec @ARGV' sqlite3 ~/.hermes/kanban.db 'select 1'",
+        "echo alarm 90; sqlite3 kanban.db .tables",
+    ])
+    def test_false_positives_pass(self, deny_config, cmd):
+        deny_config(self.GLOBS)
+        assert mod._match_user_deny_rule(cmd) is None
+
+    @pytest.mark.parametrize("cmd", [
+        "git push --force origin main",
+        "cd repo && git push --force origin main",
+        "echo hi; git push origin main -f",
+        "ls | rm -f ~/.hermes/kanban.db",
+        "true && rm ~/.hermes/kanban.db",
+    ])
+    def test_true_positives_blocked(self, deny_config, cmd):
+        deny_config(self.GLOBS)
+        assert mod._match_user_deny_rule(cmd) is not None
