@@ -653,6 +653,11 @@ def _apply_profile_override() -> None:
         # A bug in profiles.py must NEVER prevent hermes from starting
         print(f"Warning: profile override failed ({exc}), using default", file=sys.stderr)
         return
+    if os.environ.get("HERMES_HOME") != hermes_home:
+        # Tracing capture policy is per-profile: an exported HERMES_LANGFUSE_* from the launching shell
+        # would beat the target's .env (dotenv never overrides) and make a metadata profile record full.
+        for key in [k for k in os.environ if k.upper().startswith("HERMES_LANGFUSE_")]:
+            del os.environ[key]
     os.environ["HERMES_HOME"] = hermes_home
     if consume > 0:
         _explicit_cli_profile = profile_name

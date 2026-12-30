@@ -415,3 +415,19 @@ def test_module_entry_keeps_an_explicit_default_profile_over_the_sticky_one(tmp_
                          env=env, capture_output=True, text=True, timeout=120, check=True).stdout
 
     assert Path(out.strip().splitlines()[-1]).resolve() == (root / "config.yaml").resolve()
+
+
+def test_cli_profile_launch_drops_inherited_langfuse_capture(tmp_path, monkeypatch):
+    """agent-kit#193: `hermes -p X` from a shell exporting HERMES_LANGFUSE_CAPTURE=full must not
+    beat X's own .env (dotenv never overrides), so the inherited HERMES_LANGFUSE_* goes."""
+    (tmp_path / ".hermes" / "profiles" / "sma").mkdir(parents=True)
+    (tmp_path / ".hermes" / "profiles" / "sma" / "config.yaml").write_text("{}\n", encoding="utf-8")
+    result = _run_apply_profile_override(
+        tmp_path, monkeypatch, hermes_home=None, active_profile=None,
+        argv=["hermes", "-p", "sma", "chat"],
+        extra_env={"HERMES_LANGFUSE_CAPTURE": "full", "HERMES_LANGFUSE_SAMPLE_RATE": "1", "HERMES_MODEL": "keep"},
+    )
+    assert result.endswith("profiles/sma")
+    assert "HERMES_LANGFUSE_CAPTURE" not in os.environ
+    assert "HERMES_LANGFUSE_SAMPLE_RATE" not in os.environ
+    assert os.environ["HERMES_MODEL"] == "keep"
