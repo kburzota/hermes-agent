@@ -1383,14 +1383,15 @@ def _env_split_payload(tokens: list[str]) -> str | None:
     return None
 
 
-def _deny_command_variants(command: str):
+def _deny_command_variants(command: str, whole_line: bool = True):
     """Add executable projections without reparsing normalized argument data.
 
     Whole-input matching is retained for existing globs. New projections parse
     the original quote state, preserve path-specific rules, and fold only the
     executable basename (never arbitrary argument paths).
     """
-    yield from _command_detection_variants(command)
+    if whole_line:
+        yield from _command_detection_variants(command)
     pending, seen = [command], set()
     while pending:
         source = pending.pop()
