@@ -167,6 +167,11 @@ class GatewaySessionStore:
         params["cwd"] = os.path.realpath(os.getenv("TERMINAL_CWD") or os.getcwd())
         # Main's row label: ``cli``, ``oneshot`` for a finite -q/-Q run, or an explicit --source.
         params["source"] = session_source_for("cli")
+        # An inherited automation label (HERMES_SESSION_SOURCE=kanban/cron from a worker) is not a
+        # create surface; the gateway refuses it as invalid_params, so label the nested run as a CLI one.
+        from gateway.session_policy import SURFACES
+        if params["source"] not in SURFACES:
+            params["source"] = "oneshot" if os.getenv("HERMES_SINGLE_QUERY_SESSION") == "1" else "cli"
         # Main's row stamp (run_agent._launch_cwd_for_session): this process's cwd (``-w`` never
         # chdirs, so the repo root), only for a CLI-family label on a local terminal backend.
         local = (os.getenv("TERMINAL_ENV") or "local").strip().lower() in ("", "local")
