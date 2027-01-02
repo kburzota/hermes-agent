@@ -20,3 +20,19 @@ AUTHZ = {
     "allow_all_env": "MATTERMOST_ALLOW_ALL_USERS",
     "allowlist_suppresses_pairing": True,
 }
+
+# Optional second server (platform ``mattermost_2``): the same rows under the MATTERMOST_2_ prefix.
+SECOND_ENV_ENABLE_CREDENTIALS = ("MATTERMOST_2_TOKEN",)
+SECOND_ENV_OVERRIDES = (
+    EnvCred(
+        Platform.MATTERMOST_2, ("MATTERMOST_2_TOKEN",), token="MATTERMOST_2_TOKEN",
+        warn_missing=("MATTERMOST_2_URL", "MATTERMOST_2_TOKEN set but MATTERMOST_2_URL is missing"),
+        fixed=(("url", "MATTERMOST_2_URL"),),
+    ),
+    home_step(Platform.MATTERMOST_2, "MATTERMOST_2_HOME_CHANNEL"),
+)
+SECOND_AUTHZ = {
+    "allowed_users_env": "MATTERMOST_2_ALLOWED_USERS",
+    "allow_all_env": "MATTERMOST_2_ALLOW_ALL_USERS",
+    "allowlist_suppresses_pairing": True,
+}

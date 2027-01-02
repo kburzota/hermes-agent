@@ -225,6 +225,7 @@ class Platform(Enum):
     SLACK = "slack"
     SIGNAL = "signal"
     MATTERMOST = "mattermost"
+    MATTERMOST_2 = "mattermost_2"  # optional second Mattermost server (same plugin)
     MATRIX = "matrix"
     EMAIL = "email"
     SMS = "sms"
@@ -400,6 +401,7 @@ PLATFORM_TOKEN_ENV_NAMES: dict[Platform, str] = {
     Platform.DISCORD: "DISCORD_BOT_TOKEN",
     Platform.SLACK: "SLACK_BOT_TOKEN",
     Platform.MATTERMOST: "MATTERMOST_TOKEN",
+    Platform.MATTERMOST_2: "MATTERMOST_2_TOKEN",
     Platform.MATRIX: "MATRIX_ACCESS_TOKEN",
     Platform.WEIXIN: "WEIXIN_TOKEN",
 }

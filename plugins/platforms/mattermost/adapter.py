@@ -5,6 +5,14 @@ Environment variables:
     MATTERMOST_TOKEN            Bot token or personal-access token
     MATTERMOST_ALLOWED_USERS    Comma-separated user IDs
     MATTERMOST_HOME_CHANNEL     Channel ID for cron/notification delivery
+
+Second server (optional): the same adapter registers a sibling platform ``mattermost_2`` that reads
+every key above (and REPLY_MODE, REQUIRE_MENTION, THREAD_REQUIRE_MENTION, FREE_RESPONSE_CHANNELS,
+ALLOWED_CHANNELS, ALLOW_ALL_USERS, HOME_CHANNEL_NAME) under the ``MATTERMOST_2_`` prefix, e.g.
+``MATTERMOST_2_URL`` / ``MATTERMOST_2_TOKEN`` / ``MATTERMOST_2_ALLOWED_USERS``. Being its own platform,
+it gets its own sessions (the key carries ``mattermost_2``), allow-list, home channel, replies and
+send/cron targets (``mattermost_2:<channel_id>``); ``mattermost:`` always means the first server.
+Single-server env is unchanged. YAML config for the second server goes under ``platforms.mattermost_2.extra``.
 """
 
 from __future__ import annotations
@@ -72,11 +80,14 @@ def _url_filename(url: str, fallback: str) -> str:
     return url.rsplit("/", 1)[-1].split("?")[0] or fallback
 
 
-def _url_and_token(config) -> tuple[str, str]:
-    """(server URL, token): ``config`` first, MATTERMOST_URL / MATTERMOST_TOKEN env fallback."""
+_ENV, _ENV_2 = "MATTERMOST", "MATTERMOST_2"  # env prefix of the first / second server
+
+
+def _url_and_token(config, env: str = _ENV) -> tuple[str, str]:
+    """(server URL, token): ``config`` first, <env>_URL / <env>_TOKEN env fallback."""
     extra = getattr(config, "extra", {}) or {}
-    return (extra.get("url") or _get_scoped_secret("MATTERMOST_URL", ""),
-            getattr(config, "token", None) or _get_scoped_secret("MATTERMOST_TOKEN", ""))
+    return (extra.get("url") or _get_scoped_secret(f"{env}_URL", ""),
+            getattr(config, "token", None) or _get_scoped_secret(f"{env}_TOKEN", ""))
 
 
 def check_mattermost_requirements() -> bool:
@@ -89,16 +100,20 @@ def check_mattermost_requirements() -> bool:
         return False
 
 
-def validate_mattermost_config(config: PlatformConfig) -> bool:
+def validate_mattermost_config(config: PlatformConfig, env: str = _ENV) -> bool:
     """Return True when Mattermost has enough config to connect."""
-    url, token = _url_and_token(config)
+    url, token = _url_and_token(config, env)
     if not token.strip():
-        logger.debug("Mattermost: MATTERMOST_TOKEN not set")
+        logger.debug("Mattermost: %s_TOKEN not set", env)
         return False
     if not url.strip():
-        logger.warning("Mattermost: MATTERMOST_URL not set")
+        logger.warning("Mattermost: %s_URL not set", env)
         return False
     return True
+
+
+def _validate_second_config(config: PlatformConfig) -> bool:
+    return validate_mattermost_config(config, _ENV_2)
 
 
 class MattermostAdapter(BasePlatformAdapter):
@@ -106,10 +121,11 @@ class MattermostAdapter(BasePlatformAdapter):
 
     splits_long_messages = True  # send() chunks via truncate_message(MAX_POST_LENGTH)
     serial_receive_loop = True  # the WebSocket loop awaits each event before reading the next
+    _platform, _env = Platform.MATTERMOST, _ENV  # MattermostSecondAdapter: mattermost_2 / MATTERMOST_2
 
     def __init__(self, config: PlatformConfig):
-        super().__init__(config, Platform.MATTERMOST)
-        self._base_url, self._token = _url_and_token(config)
+        super().__init__(config, self._platform)
+        self._base_url, self._token = _url_and_token(config, self._env)
         self._base_url = self._base_url.rstrip("/")
         self._bot_user_id = self._bot_username = ""
         self._session: Any = None  # aiohttp.ClientSession
@@ -119,7 +135,7 @@ class MattermostAdapter(BasePlatformAdapter):
         self._closing = False
         # Reply mode: "thread" to nest replies, "off" for flat messages.
         self._reply_mode: str = (
-            config.extra.get("reply_mode", "") or _get_scoped_secret("MATTERMOST_REPLY_MODE", "off")).lower()
+            config.extra.get("reply_mode", "") or _get_scoped_secret(f"{self._env}_REPLY_MODE", "off")).lower()
         self._last_post_status: Optional[int] = None  # POST-only, read by the broken-thread-root fallback
         self._last_post_error: str = ""
         self._dedup = MessageDeduplicator()
@@ -558,14 +574,14 @@ class MattermostAdapter(BasePlatformAdapter):
         """Mention-gate a non-DM post; return the cleaned text, or None to ignore it. allowed_channels is a
         whitelist checked first (@mentions elsewhere are ignored); require_mention (default true) is
         bypassed in free_response_channels."""
-        allowed_channels = _channel_id_set(_extra_or_secret(self.config.extra, "allowed_channels", "MATTERMOST_ALLOWED_CHANNELS", blank_is_unset=False))
+        allowed_channels = _channel_id_set(_extra_or_secret(self.config.extra, "allowed_channels", f"{self._env}_ALLOWED_CHANNELS", blank_is_unset=False))
         if allowed_channels and channel_id not in allowed_channels:
             logger.debug("Mattermost: ignoring message in non-allowed channel: %s", channel_id)
             return None
-        require_mention = str(_extra_or_secret(self.config.extra, "require_mention", "MATTERMOST_REQUIRE_MENTION", "true", blank_is_unset=False)
+        require_mention = str(_extra_or_secret(self.config.extra, "require_mention", f"{self._env}_REQUIRE_MENTION", "true", blank_is_unset=False)
                               ).lower() not in {"false", "0", "no"}
         free_channels = _channel_id_set(
-            _extra_or_secret(self.config.extra, "free_response_channels", "MATTERMOST_FREE_RESPONSE_CHANNELS", blank_is_unset=False))
+            _extra_or_secret(self.config.extra, "free_response_channels", f"{self._env}_FREE_RESPONSE_CHANNELS", blank_is_unset=False))
         mention_patterns = [f"@{self._bot_username}", f"@{self._bot_user_id}"]
         has_mention = any(pattern.lower() in message_text.lower() for pattern in mention_patterns)
         if in_bot_thread and not has_mention:  # caller verified bot participation; @someone-else replies stay gated
@@ -617,7 +633,7 @@ class MattermostAdapter(BasePlatformAdapter):
 
     def _watermark_path(self) -> Path:
         from hermes_constants import get_hermes_home
-        return Path(get_hermes_home()) / "mattermost-last-seen.json"
+        return Path(get_hermes_home()) / f"{self.platform.value}-last-seen.json"  # one file per server
 
     def _load_watermark(self) -> int:
         if self._last_seen_ms is None:
@@ -702,7 +718,7 @@ class MattermostAdapter(BasePlatformAdapter):
         if not is_dm:  # DMs need no gating; channels are mention-gated.
             root_id = post.get("root_id")
             thread_open = root_id and str(_extra_or_secret(
-                self.config.extra, "thread_require_mention", "MATTERMOST_THREAD_REQUIRE_MENTION", "false",
+                self.config.extra, "thread_require_mention", f"{self._env}_THREAD_REQUIRE_MENTION", "false",
                 blank_is_unset=False)).lower() in {"false", "0", "no"}
             # shortcut: one thread GET per unmentioned thread reply, no cache; add one if the call rate hurts.
             # Test for an actual "@bot" mention: the bare username in pasted/quoted text must not skip the thread check.
@@ -737,10 +753,16 @@ class MattermostAdapter(BasePlatformAdapter):
             channel_prompt=resolve_channel_prompt(self.config.extra, channel_id, None)))
 
 
+class MattermostSecondAdapter(MattermostAdapter):
+    """A second Mattermost server on the same profile: platform ``mattermost_2``, env ``MATTERMOST_2_*``."""
+    _platform, _env = Platform.MATTERMOST_2, _ENV_2
+
+
 # --- Plugin standalone-send (out-of-process cron delivery via Mattermost REST) ---
 
 async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
-                           media_files: Optional[list] = None, force_document: bool = False) -> dict[str, Any]:
+                           media_files: Optional[list] = None, force_document: bool = False,
+                           _env: str = _ENV) -> dict[str, Any]:
     """Send via the Mattermost v4 REST API without a live gateway adapter (out-of-process cron).
 
     Token/URL: ``pconfig`` with env fallback. ``media_files`` upload via ``POST /files`` and attach by
@@ -751,10 +773,10 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
     except ImportError:
         return send_error("aiohttp not installed. Run: pip install aiohttp")
 
-    base_url, token = _url_and_token(pconfig)
+    base_url, token = _url_and_token(pconfig, _env)
     base_url, token = base_url.rstrip("/"), token.strip()
     if not base_url or not token:
-        return send_error("Mattermost standalone send: MATTERMOST_URL and MATTERMOST_TOKEN must both be set")
+        return send_error(f"Mattermost standalone send: {_env}_URL and {_env}_TOKEN must both be set")
     upload_headers = {"Authorization": f"Bearer {token}"}
     headers = {**upload_headers, "Content-Type": "application/json"}
     try:
@@ -788,11 +810,17 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
                     body = await resp.text()
                     return send_error(f"Mattermost API error ({resp.status}): {body[:400]}")
                 data = await resp.json()
-            return {"success": True, "platform": "mattermost", "chat_id": chat_id, "message_id": data.get("id")}
+            platform = Platform.MATTERMOST_2.value if _env == _ENV_2 else Platform.MATTERMOST.value
+            return {"success": True, "platform": platform, "chat_id": chat_id, "message_id": data.get("id")}
     except aiohttp.ClientError as exc:
         return send_error(f"Mattermost send failed (network): {exc}")
     except Exception as exc:
         return send_error(f"Mattermost send failed: {exc}")
+
+
+async def _standalone_send_second(pconfig, chat_id: str, message: str, **kwargs: Any) -> dict[str, Any]:
+    """``_standalone_send`` for the second server: never falls back to the first server's env."""
+    return await _standalone_send(pconfig, chat_id, message, **kwargs, _env=_ENV_2)
 
 
 # --- Interactive setup wizard ---
@@ -860,6 +888,7 @@ def _apply_yaml_config(yaml_cfg: dict, mattermost_cfg: dict) -> dict | None:
 
 
 _is_connected = _env_is_connected("MATTERMOST_TOKEN", "MATTERMOST_URL")
+_is_connected_second = _env_is_connected("MATTERMOST_2_TOKEN", "MATTERMOST_2_URL")
 
 
 # System-prompt platform hint (PlatformEntry.platform_hint); cached-prompt bytes, keep stable.
@@ -893,4 +922,23 @@ def register(ctx) -> None:
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
         **SEND_ENTRY_KWARGS,  # send_message target syntax (channel:thread)
+    )
+    # Optional second server (chat.bellolane.com beside chat.burzota.com): a sibling platform, so core
+    # keys sessions, allow-lists, home channel and send/cron targets on ``mattermost_2`` separately.
+    ctx.register_platform(
+        name="mattermost_2", label="Mattermost (second server)", adapter_factory=MattermostSecondAdapter,
+        dashboard_description="A second Mattermost server on the same profile.",
+        docs_url="https://mattermost.com/deploy/",
+        dashboard_env_vars=("MATTERMOST_2_URL", "MATTERMOST_2_TOKEN", "MATTERMOST_2_ALLOWED_USERS"),
+        check_fn=check_mattermost_requirements, validate_config=_validate_second_config,
+        is_connected=_is_connected_second, required_env=["MATTERMOST_2_URL", "MATTERMOST_2_TOKEN"],
+        install_hint="pip install aiohttp",
+        cron_deliver_env_var="MATTERMOST_2_HOME_CHANNEL",
+        standalone_sender_fn=_standalone_send_second,
+        max_message_length=MAX_POST_LENGTH, emoji="💬", allow_update_command=True,
+        platform_hint=_PLATFORM_HINT,
+        display_tier="medium",
+        env_overrides=gateway_env.SECOND_ENV_OVERRIDES,
+        env_enable_credentials=gateway_env.SECOND_ENV_ENABLE_CREDENTIALS, **gateway_env.SECOND_AUTHZ,
+        **SEND_ENTRY_KWARGS,
     )
