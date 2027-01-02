@@ -47,3 +47,21 @@ optional_env:
     description: "If set, the bot only responds in these channels (whitelist)."
     prompt: "Allowed channel IDs (comma-separated)"
     password: false
+  # Optional second server on the same profile (platform ``mattermost_2``); every MATTERMOST_* key
+  # above also works with the MATTERMOST_2_ prefix.
+  - name: MATTERMOST_2_URL
+    description: "Second Mattermost server URL (optional, e.g. https://chat.two.example)"
+    prompt: "Second Mattermost server URL"
+    password: false
+  - name: MATTERMOST_2_TOKEN
+    description: "Bot token on the second Mattermost server"
+    prompt: "Second Mattermost bot token"
+    password: true
+  - name: MATTERMOST_2_ALLOWED_USERS
+    description: "Comma-separated user IDs allowed on the second Mattermost server"
+    prompt: "Allowed users on the second server (comma-separated)"
+    password: false
+  - name: MATTERMOST_2_HOME_CHANNEL
+    description: "Default channel ID on the second server for cron / notification delivery"
+    prompt: "Second server home channel ID"
+    password: false
